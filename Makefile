@@ -1,8 +1,37 @@
 # Compile Noise Source as user space application
+JENT_CONFIG ?= config.mk
+-include $(JENT_CONFIG)
+
+# Build options, named after the CMake options they mirror. Each default below
+# applies only when neither $(JENT_CONFIG) nor the command line sets it. A
+# switch is on for 1 and off for anything else.
+INTERNAL_TIMER ?= 1
+MOCK_TIMER ?= 0
+ENABLE_STACK_PROTECTOR ?= 1
+# Register jent_get_nstime() reads on AArch64; empty keeps cntvct_el0.
+AARCH64_NSTIME_REGISTER ?=
+ENABLE_SANITIZERS ?= 0
+ENABLE_THREAD_SANITIZER ?= 0
+ENABLE_COVERAGE ?= 0
+ENABLE_FUZZING ?= 0
+ENABLE_TOOLS ?= 0
+BUILD_TESTING ?= 0
+# Empty builds both libraries and installs the shared one, as this Makefile
+# always has; 1 builds and installs only the shared, 0 only the static.
+BUILD_SHARED_LIBS ?=
+
+ifeq ($(strip $(ENABLE_FUZZING)),1)
+$(error ENABLE_FUZZING needs the CMake build: the harness under tests/fuzz has no Makefile)
+endif
+ifeq ($(strip $(ENABLE_TOOLS)),1)
+$(warning ENABLE_TOOLS is ignored: the tools under tests/ are built only by CMake)
+endif
+ifeq ($(strip $(ENABLE_SANITIZERS))$(strip $(ENABLE_THREAD_SANITIZER)),11)
+$(error ENABLE_SANITIZERS and ENABLE_THREAD_SANITIZER cannot be combined)
+endif
 
 CC ?= gcc
 #Hardening
-ENABLE_STACK_PROTECTOR ?= 1
 CFLAGS ?= -fwrapv --param ssp-buffer-size=4 -fvisibility=hidden -fPIE -Wcast-align -Wmissing-field-initializers -Wshadow -Wswitch-enum
 CFLAGS +=-Wextra -Wall -pedantic -fPIC -O0 -fwrapv -Wconversion -std=c11
 
@@ -16,7 +45,20 @@ LDFLAGS +=-pthread
 UNAME_S := $(shell uname -s)
 
 # Enable internal timer support
+ifeq ($(strip $(INTERNAL_TIMER)),1)
 CFLAGS += -DJENT_CONF_ENABLE_INTERNAL_TIMER
+endif
+
+# Testing only: a build with the mock timer produces no entropy of its own.
+ifeq ($(strip $(MOCK_TIMER)),1)
+$(warning MOCK_TIMER is on: this build is for testing and produces no entropy of its own)
+CFLAGS += -DJENT_CONF_ENABLE_MOCK_TIMER
+endif
+
+# The code pastes the name into an asm string, so it has to arrive quoted.
+ifneq (,$(strip $(AARCH64_NSTIME_REGISTER)))
+CFLAGS += -DAARCH64_NSTIME_REGISTER='"$(strip $(AARCH64_NSTIME_REGISTER))"'
+endif
 
 # Haiku maps the POSIX errno names onto its own B_* error codes, which are
 # negative (based at INT_MIN), so the "return -EXXX" convention this library
@@ -35,7 +77,7 @@ else
   GCC_GTEQ_490 := $(shell expr `$(CC) -dumpfullversion | sed -e 's/\.\([0-9][0-9]\)/\1/g' -e 's/\.\([0-9]\)/0\1/g' -e 's/^[0-9]\{3,4\}$$/&00/'` \>= 40900)
 endif
 
-ifeq "$(ENABLE_STACK_PROTECTOR)" "1"
+ifeq ($(strip $(ENABLE_STACK_PROTECTOR)),1)
   ifeq "$(GCC_GTEQ_490)" "1"
     SSP_FLAG := -fstack-protector-strong
   else
@@ -79,14 +121,29 @@ ifeq "$(ZCUR_USABLE)" "yes"
   CFLAGS += -fzero-call-used-regs=used
 endif
 
+# Development instrumentation, as the CMake options of the same names. Added
+# after the probes above so that none of them runs with these flags.
+ifeq ($(strip $(ENABLE_SANITIZERS)),1)
+CFLAGS += -fsanitize=address,undefined
+LDFLAGS += -fsanitize=address,undefined
+endif
+ifeq ($(strip $(ENABLE_THREAD_SANITIZER)),1)
+CFLAGS += -fsanitize=thread -fno-omit-frame-pointer -g
+LDFLAGS += -fsanitize=thread
+endif
+ifeq ($(strip $(ENABLE_COVERAGE)),1)
+CFLAGS += --coverage -O0 -g
+LDFLAGS += --coverage
+endif
+
 # Change as necessary
-PREFIX := /usr/local
+PREFIX ?= /usr/local
 # library target directory (either lib or lib64)
-LIBDIR := lib
+LIBDIR ?= lib
 
 # include target directory
-INCDIR := include
-SRCDIR := src
+INCDIR ?= include
+SRCDIR ?= src
 
 NAME := jitterentropy
 # grep -E rather than egrep: the latter is deprecated and GNU grep 3.8 (RHEL 10,
@@ -189,7 +246,7 @@ RECORD_VERSION_SCRIPT := $(RECORD_DIR)/record.lds
 RECORD_SO_LDFLAGS := -Wl,--version-script=$(RECORD_VERSION_SCRIPT)
 endif
 RECORD_SOLINK := lib$(RECORD_NAME).$(SOEXT)
-ifeq ($(ENABLE_RECORDING),1)
+ifeq ($(strip $(ENABLE_RECORDING)),1)
 RECORD_ALL := $(RECORD_NAME) $(RECORD_NAME)-static
 RECORD_INSTALL := install-record
 endif
@@ -206,7 +263,7 @@ RNGD_OBJS := jitterentropy-rngd.o
 SBINDIR := sbin
 JENT_SYSTEMD_UNITDIR ?= lib/systemd/system
 RNGD_UNITDIR := $(if $(filter /%,$(JENT_SYSTEMD_UNITDIR)),,$(PREFIX)/)$(JENT_SYSTEMD_UNITDIR)
-ifeq ($(ENABLE_RNGD),1)
+ifeq ($(strip $(ENABLE_RNGD)),1)
 ifneq ($(UNAME_S),Linux)
 $(error ENABLE_RNGD needs Linux: the daemon feeds the Linux /dev/random)
 endif
@@ -214,11 +271,32 @@ RNGD_ALL := $(RNGD_NAME)
 RNGD_INSTALL := install-rngd
 endif
 
-.PHONY: all scan install clean distclean check $(NAME) $(NAME)-static \
+# Which of the libraries to build and install, from BUILD_SHARED_LIBS. The
+# static install brings the recording archive along through install-static.
+ifeq (,$(strip $(BUILD_SHARED_LIBS)))
+LIB_ALL := $(NAME) $(NAME)-static
+LIB_INSTALL := install-shared $(RECORD_INSTALL)
+else ifeq ($(strip $(BUILD_SHARED_LIBS)),1)
+LIB_ALL := $(NAME)
+LIB_INSTALL := install-shared $(RECORD_INSTALL)
+RECORD_ALL := $(filter-out $(RECORD_NAME)-static,$(RECORD_ALL))
+else
+LIB_ALL := $(NAME)-static
+LIB_INSTALL := install-static
+RECORD_ALL := $(filter-out $(RECORD_NAME),$(RECORD_ALL))
+endif
+
+# The test programs, built but not run, as CMake's BUILD_TESTING does; make
+# check runs them.
+ifeq ($(strip $(BUILD_TESTING)),1)
+TESTS_ALL := tests
+endif
+
+.PHONY: all scan install clean distclean check tests $(NAME) $(NAME)-static \
 	$(RECORD_NAME) $(RECORD_NAME)-static install-record install-record-static \
 	install-rngd check-rngd
 
-all: $(NAME) $(NAME)-static $(RECORD_ALL) $(RNGD_ALL)
+all: $(LIB_ALL) $(RECORD_ALL) $(RNGD_ALL) $(TESTS_ALL)
 
 lib$(NAME).a: $(OBJS)
 	$(AR) rcs lib$(NAME).a $(OBJS)
@@ -252,6 +330,10 @@ $(RNGD_NAME): $(RNGD_OBJS) lib$(NAME).a
 # The unit and health tests, through their own Makefiles: they absorb the
 # library sources rather than linking the library, so nothing here has to be
 # built first. CMake/CTest remains the primary way to run them.
+tests:
+	$(MAKE) -C tests/unit all
+	$(MAKE) -C tests/health all
+
 check:
 	$(MAKE) -C tests/unit check
 	$(MAKE) -C tests/health check
@@ -269,8 +351,7 @@ scan: $(analyze_plists)
 cppcheck:
 	cppcheck --force -q --enable=performance --enable=warning --enable=portability $(shell find * -name \*.h -o -name \*.c)
 
-install: install-man install-shared install-includes $(RECORD_INSTALL) \
-	$(RNGD_INSTALL)
+install: install-man $(LIB_INSTALL) install-includes $(RNGD_INSTALL)
 
 # The pages install-man installs: the library's, the kernel module's where
 # there is one to load, the recording library's and the daemon's where they
@@ -279,10 +360,10 @@ MANPAGES := doc/$(NAME).3 $(wildcard doc/jent_*.3)
 ifeq ($(UNAME_S),Linux)
 MANPAGES += doc/jitter_rng.4
 endif
-ifeq ($(ENABLE_RECORDING),1)
+ifeq ($(strip $(ENABLE_RECORDING)),1)
 MANPAGES += doc/$(RECORD_NAME).3
 endif
-ifeq ($(ENABLE_RNGD),1)
+ifeq ($(strip $(ENABLE_RNGD)),1)
 MANPAGES += doc/$(RNGD_NAME).1
 endif
 
