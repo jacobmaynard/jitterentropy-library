@@ -32,7 +32,7 @@ option(MOCK_TIMER "Allow the time source to be replaced by a caller-supplied cal
 option(ENABLE_RECORDING "Also build and install libjitterentropy-record: the library with the raw noise recording API of jitterentropy-record.h added, for recording where no tool can run; not for production" OFF)
 option(ENABLE_KERNEL_LIB "Also build and install libjitterentropy-kernel and the jitter_rng tool: user space access to the jitter_rng Linux kernel module (Linux only)" OFF)
 option(ENABLE_TOOLS "Build and install the recording and validation tools (jitterentropy-rng, getrawentropy, extractlsb, ...), which live under tests/" ON)
-option(ENABLE_RNGD "Also build and install jitterentropy-rngd, the daemon feeding the Jitter RNG into the Linux /dev/random, and its systemd unit (Linux only)" OFF)
+option(ENABLE_RNGD "Also build and install jitterentropy-rngd, the daemon feeding the Jitter RNG into the kernel's /dev/random, and its systemd unit, rc.d script or launchd plist (Linux, FreeBSD, NetBSD, OpenBSD, macOS)" OFF)
 option(BUILD_TESTING "Build the test programs and register the CTest suite" ON)
 
 # CMake sets MSVC itself; do the same for the others.
@@ -203,7 +203,51 @@ set(JITTER_PC_CFLAGS "")
 if(WIN32)
     if(MSVC)
         # MSVC deprecates the portable spellings for its own _s variants.
-        list(APPEND JITTER_C_FLAGS  /Od /W4 /D_CRT_SECURE_NO_WARNINGS)
+        list(APPEND JITTER_C_FLAGS  /Od /Ob0 /W4 /D_CRT_SECURE_NO_WARNINGS)
+
+        # The entropy core must not be optimized, and the __OPTIMIZE__ guard
+        # in src/jitterentropy-base.c does not exist on MSVC. Appending /Od is
+        # not enough: the /Ob2 and /Ob1 of Release and RelWithDebInfo outlive
+        # it, and jent_delta(), jent_udiv64() and uint32rotl() were inlined
+        # into the timed loop. So the configuration flags are rewritten, in
+        # directory scope: the library and every test below that compiles the
+        # sources into itself, not a parent project. The /Od /Ob0 in
+        # JITTER_C_FLAGS still come last, which covers add_compile_options().
+        #
+        # /GL is refused: it defers code generation to the linker under /LTCG,
+        # which no flag checked here controls.
+        foreach(_var CMAKE_C_FLAGS CMAKE_C_FLAGS_DEBUG CMAKE_C_FLAGS_RELEASE
+                     CMAKE_C_FLAGS_RELWITHDEBINFO CMAKE_C_FLAGS_MINSIZEREL)
+            if("${${_var}}" MATCHES "[-/]GL( |$)")
+                message(FATAL_ERROR
+                    "${_var} carries /GL: whole-program optimization defers "
+                    "code generation to the linker, where the unoptimized "
+                    "build the entropy core requires cannot be enforced. "
+                    "Remove it.")
+            endif()
+            string(REGEX REPLACE "[-/]O[12x]( |$)" "/Od\\1" ${_var} "${${_var}}")
+            string(REGEX REPLACE "[-/]Ob[123]( |$)" "/Ob0\\1" ${_var} "${${_var}}")
+        endforeach()
+        foreach(_var CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS
+                     CMAKE_STATIC_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
+            foreach(_cfg "" _DEBUG _RELEASE _RELWITHDEBINFO _MINSIZEREL)
+                if("${${_var}${_cfg}}" MATCHES "[-/]LTCG")
+                    message(FATAL_ERROR
+                        "${_var}${_cfg} carries /LTCG: link-time code "
+                        "generation is where /GL defers the optimization the "
+                        "entropy core must not have. Remove it.")
+                endif()
+            endforeach()
+        endforeach()
+        foreach(_cfg "" _DEBUG _RELEASE _RELWITHDEBINFO _MINSIZEREL)
+            if(CMAKE_INTERPROCEDURAL_OPTIMIZATION${_cfg})
+                message(FATAL_ERROR
+                    "CMAKE_INTERPROCEDURAL_OPTIMIZATION${_cfg} is on: on MSVC "
+                    "that is /GL and /LTCG, which defer code generation to the "
+                    "linker, where the unoptimized build the entropy core "
+                    "requires cannot be enforced. Turn it off.")
+            endif()
+        endforeach()
     else()
         list(APPEND JITTER_C_FLAGS  -fwrapv --param ssp-buffer-size=4 -fvisibility=hidden -Wcast-align
         -Wmissing-field-initializers -Wshadow -Wswitch-enum -Wextra -Wall -pedantic -O0 -fwrapv -Wconversion)
@@ -671,11 +715,11 @@ if(ENABLE_KERNEL_LIB)
     add_subdirectory(linux_kernel/userspace)
 endif()
 
-# jitterentropy-rngd and its systemd unit; see rngd/CMakeLists.txt.
+# jitterentropy-rngd and its service file; see rngd/CMakeLists.txt.
 if(ENABLE_RNGD)
-    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD|NetBSD|OpenBSD|Darwin)$")
         message(FATAL_ERROR
-            "ENABLE_RNGD needs Linux: the daemon feeds the Linux /dev/random")
+            "ENABLE_RNGD needs Linux, FreeBSD, NetBSD, OpenBSD or macOS: the daemon feeds their /dev/random")
     endif()
     add_subdirectory(rngd)
 endif()

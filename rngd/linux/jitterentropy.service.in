@@ -1,7 +1,7 @@
 # Systemd configuration file
 #
 # The Jitterentropy RNGd does not depend on any other system
-# services. Futhermore, we want to start it as early as possible
+# services. Furthermore, we want to start it as early as possible
 # in the boot cycle so that other services requiring
 # random numbers (like SSHD, TLS-based services) benefit
 # from a properly seeded /dev/?random
@@ -19,12 +19,15 @@ Before=sysinit.target
 # foreground, which Type=notify requires in order to track it.
 Type=notify
 NotifyAccess=main
-CapabilityBoundingSet=CAP_SYS_ADMIN
+# CAP_IPC_LOCK: a new Jitter RNG instance, which the health tests can start, may
+# have to lock more than LimitMEMLOCK along with the one it replaces.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_IPC_LOCK
 DeviceAllow=/dev/null rw
 DeviceAllow=/dev/random rw
 DevicePolicy=strict
 ExecStart=@PATH@/jitterentropy-rngd -F
 IPAddressDeny=any
+LimitCORE=0
 LimitMEMLOCK=2M
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
@@ -54,6 +57,8 @@ SystemCallFilter=~@chown @clock @cpu-emulation @debug @ipc @module @mount @obsol
 # The internal timer's thread pins itself to a CPU of its own, which
 # @resources denies; the filter would kill the daemon for it with SIGSYS.
 SystemCallFilter=sched_setaffinity
+# It drops the capabilities it does not need, which @privileged denies.
+SystemCallFilter=capget capset
 UMask=0077
 
 [Install]

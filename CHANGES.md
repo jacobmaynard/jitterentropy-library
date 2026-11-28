@@ -7,6 +7,7 @@
  * Jitter RNG core: fix reporting of a permanent RCT failure during jent_entropy_init* - it was reported as EHEALTH instead of ERCT
  * Jitter RNG core: publish the process-wide state - the self test verdict, the common timer GCD, the forced internal timer, the configuration switch blocks and the memoized cache geometry - through atomic load and store (new arch/jitterentropy-arch-atomic.{c,h}) instead of plain access. The registered FIPS failure callback goes through them as well: it is not a latch, and two threads registering at once - or one registering while another generates from a collector that would call it - raced on a function pointer the reader then called. Every one of them is a latch or a memo whose racing writers agree on the value, so the effect was benign, but they were data races by the memory model and a thread sanitizer reported each of them. jent_entropy_init and jent_entropy_init_ex may now be called from several threads at once; the configuration calls (notime CPU, notime implementation, FIPS failure callback) still have to precede any concurrent use
  * Jitter RNG core: establish the common timer divisor per clock rather than per process. The platform clock and the counting thread of the internal timer have unrelated granularities, so whichever startup ran first imposed its divisor on the other - truncating the jitter out of the counting thread's deltas, or leaving the platform clock's un-normalized
+ * Jitter RNG core: a startup asking for the internal timer on a single CPU or without a thread backend returns ENOTIME rather than EMEM and no longer forces the internal timer for the process, which left it unable to allocate any collector afterwards (issue #232)
  * Jitter RNG core: refuse a collector whose clock no startup has measured, rather than substituting a divisor of one for it. Only the instances that do the measuring - the startup's own collector and the raw noise recording - run without one
  * Health tests: the reallocation on a health test failure no longer carries the APT base and the lag history when it changed the clock - those are delta values of a noise source the replacement is not reading. The RCT priming is a cutoff rather than anything the old clock produced and is carried as before
  * Health tests: a FIPS or NTG.1 instance keeps its clock across that reallocation. The recovery could otherwise fall back to the internal timer, continuing as a different noise source and taking every instance allocated afterwards with it
@@ -33,12 +34,36 @@
  * Linux kernel: the jitter_rng module - out of tree, through DKMS or built into the kernel - with /dev/jitterentropy, /dev/hwrng, crypto API, /proc/jitterentropy, debugfs raw sample and ioctl interfaces and a periodic self test; see linux_kernel/README.md and jitter_rng(4). Its debugfs interface records through jent_record_alloc, jent_record_prime, jent_record_sample and jent_record_free of libjitterentropy-record, its ioctls read the jent_entropy_collector_* accessors, and the raw collector of its recordings runs the conditioning self tests first
  * Linux kernel: libjitterentropy-kernel and the jitter_rng tool, user space access to the module's interfaces; CMake builds and installs them with ENABLE_KERNEL_LIB
  * Daemon: jitterentropy-rngd, which feeds the Jitter RNG into the Linux /dev/random, is part of this tree (taken from https://github.com/smuellerDD/jitterentropy-rngd at 1.3.3-prerelease) and links the library; CMake builds and installs it and its systemd unit with ENABLE_RNGD, make with ENABLE_RNGD=1, which installs its man page as well. New are --oneshot, --fips, --ntg1, --force-internal-timer and --disable-internal-timer, and --phase1 and --phase2 for its reseed schedule; a failed injection or reinitialization no longer ends the daemon, an empty entropy pool is topped up, and the unit no longer kills the daemon when the internal timer pins its thread
+ * Daemon: a permanent health test failure of the Jitter RNG ends jitterentropy-rngd with exit status 2, with or without --exit-on-error, instead of re-initializing the Jitter RNG and injecting from a new instance whose health tests started afresh. The daemon's exit statuses are its own now rather than errnos, which differ per system and reach into the 128+n of signals: with --exit-on-error 3 for EIO, 4 for EINVAL, 5 for EPERM or EACCES, 1 for any other errno, so that a monitor can tell the permanent failure from those
+ * Daemon: a failure of the injections that outlasts the retries is logged at any verbosity, once, as is their recovery. A daemon without --exit-on-error stayed up seeding nothing and said so only with -v
+ * Daemon: an injection the kernel refuses no longer stays in memory until the next one, and the wipes before free and before an exit on a refused write hold under optimization
+ * Daemon: --unprivileged on Linux writes to /dev/urandom in place of RNDADDENTROPY and RNDRESEEDCRNG and so needs no root, at startup and then periodically alone, every 10 minutes or as --interval says. No entropy is credited and no reseed requested
+ * Daemon: a PID file the daemon may no longer remove is reported and emptied rather than left as it was; a first seed failing on a kernel that is not ready is retried every 5 seconds rather than on every wakeup; with --exit-on-error a write refused after the switch to --user exits with 5; the FreeBSD rc.d script starts after syslogd, as capability mode cannot connect to it later, and the Docker files grant IPC_LOCK for the memory lock of FIPS and NTG.1 mode
+ * Daemon: on Linux, jitterentropy-rngd is not dumpable from its start, so that it leaves no core dump and takes no debugger short of CAP_SYS_PTRACE, sets no_new_privs and refuses memory turning executable. After the first seed, and with --oneshot before it, it drops every capability but CAP_SYS_ADMIN and CAP_IPC_LOCK; --generate keeps only the latter once its file is open. It builds against kernel headers without RNDRESEEDCRNG
+ * Daemon: jitterentropy-rngd logs at any verbosity its schedule, the first seed, on Linux the kernel it met with the outcome of its first RNDRESEEDCRNG, the PID it detached as, a clean shutdown and the end of a successful --oneshot
+ * Daemon: a failed first seed is retried every 5 seconds rather than at the next forced reseed, on the LRNG as well, a failed RNDRESEEDCRNG no longer undoes an injection the kernel took, and a detaching daemon returns only once nothing that can fail its start is left, with the exit status of a daemon that ended before
+ * Daemon: on Linux, jitterentropy-rngd waits in ppoll(2) rather than pselect(2): with a raised RLIMIT_NOFILE and over 1020 descriptors left open by its parent, its own lay past FD_SETSIZE and overflowed the fd_sets on its stack
+ * Daemon: an injection the kernel refuses no longer re-initializes the Jitter RNG, which keeps what its health tests raised; --status needs no root; a relative --pid or --device means the directory the daemon started in rather than /; a log whose reader went away no longer ends the daemon; and a capability drop or hardening the kernel refuses is logged at any verbosity
+ * Daemon: --generate writes the given number of bytes of the Jitter RNG to stdout, or to the file of --output, raw or with --hex as hex digits, and exits without seeding the kernel, so that it needs neither root nor /dev/random
+ * Daemon: standard input, output and error that are closed at startup are opened on /dev/null. /dev/random took the number of a closed stdout before, and the detaching daemon reopening stdout on /dev/null made it seed /dev/null from then on
+ * Daemon: --interval on Linux as well, a seed every that many seconds as on the other systems: the alarm goes off that often in either phase and injects each time, regardless of the kernel's entropy estimate; it does not go with --phase1 and --phase2, and on a kernel with the LRNG, which reseeds by itself, it and they end the daemon at its start
+ * Daemon: on Linux the alarm is a timerfd the daemon waits on along with /dev/random, instead of alarm(2) and SIGALRM: no signal handler, and the periods that pass while the daemon is busy count toward the forced reseed rather than getting lost
+ * Daemon: --status prints the status document as jent_status() writes it, without the empty line that followed it
+ * Daemon: with -vv the status document of the Jitter RNG is logged, a line per line, after its initialization at the start, after every re-initialization by the daemon and after every one the Jitter RNG makes itself to recover from an intermittent health test failure
+ * Daemon: on Linux SIGUSR1 logs the status document of the Jitter RNG at any verbosity, read from a signalfd; the log on stdout is flushed after each message, so that it reaches the journal under systemd when it is written rather than when the buffer is full
+ * Daemon: on Linux SIGUSR2 reseeds the kernel now - an injection and RNDRESEEDCRNG, with the LRNG, which reseeds by itself, the injection alone - read from the signalfd of SIGUSR1, its outcome logged at any verbosity
+ * Daemon: SIGUSR1 and SIGUSR2 on FreeBSD, NetBSD, OpenBSD and macOS as well - the status, and a seed written to /dev/random now - blocked but while the daemon waits for the next seed, which they do not put off
+ * Daemon: the PID file of --pid must be a regular file of the daemon's user with no other link, as the file of --output must be: a hard link planted in its place, which the daemon running as root truncated and overwrote with its PID, or a FIFO ends the start with 1 and stays untouched
  * Build: CMake 3.22 is the minimum version. The shared library exports the API of jitterentropy.h and nothing else (version.lds), so the undeclared jent_gcd_* exports of 3.7.0 are gone, and jitterentropy-base-user.h is no longer installed: callers of its helpers such as jent_get_nstime must provide their own
  * Build: new CMake options ENABLE_TOOLS, BUILD_TESTING, ENABLE_RECORDING, ENABLE_RNGD, MOCK_TIMER and the sanitizer, coverage and fuzzing options; the Makefile takes ENABLE_RECORDING=1 and ENABLE_RNGD=1
  * Build: the pkg-config file names -ljitterentropy in Libs for a static build as well, where only "pkg-config --static" printed it; the tools of a CMake install find the shared library through an rpath relative to themselves, and the macOS dylib names itself by its installed path
+ * Build: MSVC Release, RelWithDebInfo and MinSizeRel builds no longer inline helpers into the timed noise loop - /O1, /O2 and /Ox become /Od and /Ob1-/Ob3 become /Ob0 - and /GL, /LTCG and CMAKE_INTERPROCEDURAL_OPTIMIZATION are refused
+ * Build: jitterentropy-rngd alone - the CMake install component rngd is the daemon and its service file (cmake --install <dir> --component rngd), and make install-rngd builds and installs the daemon, its unit and its man page without ENABLE_RNGD=1. The default package of the nix flake has the daemon, and .#jitterentropy-rngd is the daemon alone, the library linked in
  * Tests: libjitterentropy-record, the raw noise recording as a library for recording where no tool can run - jent_record_raw into a file, jent_record_run as jitterentropy-hashtime's command line describes it, and jent_record_alloc and its siblings one delta at a time. It carries a private copy of the library, exports nothing else and links beside libjitterentropy; built with ENABLE_RECORDING, not for production
  * Tests: add the tools jitterentropy-cpuinfo and jitterentropy-flags, which encodes and decodes the flags word from the JENT_* macros; jitterentropy-hashtime, jitterentropy-osr and jitterentropy-rng share their option parsing, a repeated --max-mem or --hloopcnt replacing the field instead of or-ing into it
  * Tests: improved test support - unit tests for src/ and arch/ (make check without CMake), induced failure tests of the health tests, fuzzing, NixOS VM tests of the kernel module, and CI on more platforms, including an EFI application without an operating system
+ * Tests: FORCE_NOTIME_NOISE_SOURCE of the user space recording scripts forces the internal timer, as its comment says; it passed --disable-internal-timer, so its recordings held the deltas of the hardware timer
+ * Tests: NixOS VM tests of jitterentropy-rngd under its systemd unit and in the foreground, on the default kernel (the rngd check) and on Linux 6.18 with the LRNG v60 patch set of https://github.com/smuellerDD/lrng in place of random.c (rngd-lrng, its kernel .#lrng-kernel), where the daemon leaves the reseeding to the LRNG
  * Jitter RNG core: apply LLM code review -> add sanity checks
  * Jitter RNG core: add UUID generation and update status printing
  * Jitter RNG core: try to pin the timer thread to one CPU
@@ -48,12 +73,12 @@
  * Add secure memory implementation for Linux and {Net,Open,Free}BSD, MacOS and Windows
  * Update supported CMake version to 3.10
  * doc: use Doxygen-style comments
- * NTG.1 compliance: Modify startup such that the memory access and SHA-3 loop are treated as independent noise sources which are sampled to collect at least 240 bits each before first block of random numbers is released
+ * NTG.1 compliance: Modify startup such that the memory access and SHA-3 loop are treated as independent noise sources which are sampled to collect at least 240 bits each before the first block of random numbers is released
  * Remove all code when JENT_CONF_DISABLE_LOOP_SHUFFLE is unset. This code is already discouraged for a long time. Now it is taken out for good.
  * If cache size cannot be detected from base system (e.g. virtualization), use the requested memory size.
  * Change the stuck test to always calculate the absolute values of the 2nd and 3rd discrete derivation of time.
  * Replace SHA3-256 output generation with XDRBG-256
- * Prune the jitterentropy.h header file of internal definitions and delcarations which are moved to src/jitterentropy-internal.h. With that, jitterentropy.h only contains the API. This modification does not alter the Jitter RNG behavior at all.
+ * Prune the jitterentropy.h header file of internal definitions and declarations which are moved to src/jitterentropy-internal.h. With that, jitterentropy.h only contains the API. This modification does not alter the Jitter RNG behavior at all.
  * Update secure storage memory implementation for libgcrypt and OpenSSL
  * Add API jent_status
 
@@ -72,7 +97,7 @@
  * Add support for SunPRO compiler
  * Fix compilation on OpenBSD by replacing sed with tr
  * internal timer: Add support for Apple
- * Various small fixes to compilation to imporve portability
+ * Various small fixes to compilation to improve portability
 
 3.6.0
  * Remove bi-modal behavior of conditioning function
@@ -94,7 +119,7 @@
 3.4.0
  * enhancement: add API call jent_set_fips_failure_callback as requested by Daniel Ojalvo
  * fix: Change the SHA-3 integration: The entropy pool is now a SHA-3 state.
-It is filled with the time delta containing entropy and auxiliary data that does not contain entropy using a SHA update operation. The auxiliary data is calculated by a SHA-3 hashing of some varying state data. The time delta that contains entropy is measured about the SHA-3 hasing of the auxiliary data. This satisfies FIPS 140-3 IG D.K resolutions 4, 6, and 8.
+It is filled with the time delta containing entropy and auxiliary data that does not contain entropy using a SHA update operation. The auxiliary data is calculated by a SHA-3 hashing of some varying state data. The time delta that contains entropy is measured about the SHA-3 hashing of the auxiliary data. This satisfies FIPS 140-3 IG D.K resolutions 4, 6, and 8.
  * enhancement: add CMake support by Andrew Hopkins
 
 3.3.1
@@ -124,7 +149,7 @@ It is filled with the time delta containing entropy and auxiliary data that does
  * Add link call to pthreads library as suggested by Mikhail Novosyolov
  * Add ENTROPY_SAFETY_FACTOR to apply consideration of asymptotically reaching
    full entropy following SP800-90C suggested by Joshua Hill
- * Add test for finiding more entropy by changing the memory buffer size
+ * Add test for finding more entropy by changing the memory buffer size
    used for the memory access loop
  * Increase the memory buffer size to 512 kBytes per default based on
    measurements on systems with low entropy.
@@ -138,7 +163,7 @@ It is filled with the time delta containing entropy and auxiliary data that does
 
 3.0.2
  * Small fixes suggested by Joshua Hill
- * Update the invocation of SHA-3 invocation: each loop iteration defined by the loop shuffle is a self-contained SHA-3 operation. Therefore, the conditioning information is always *one* SHA-3 operation with different time duration.
+ * Update the invocation of SHA-3: each loop iteration defined by the loop shuffle is a self-contained SHA-3 operation. Therefore, the conditioning information is always *one* SHA-3 operation with different time duration.
  * add JENT_CONF_DISABLE_LOOP_SHUFFLE config option allowing disabling of the shuffle operation
  * Use -O0
 
@@ -182,7 +207,7 @@ It is filled with the time delta containing entropy and auxiliary data that does
    during compile time
 
 2.0.1:
- * Invcation of stuck test during initalization
+ * Invocation of stuck test during initialization
 
 2.0.0:
  * Replace the XOR folding of a time delta with an LFSR -- the use of an
@@ -191,11 +216,11 @@ It is filled with the time delta containing entropy and auxiliary data that does
 1.2.0:
  * Use constant time operation of jent_stir_pool to prevent leaking
    timing information about RNG.
- * Make it compile on 32 bit archtectures
+ * Make it compile on 32 bit architectures
 
 1.1.0:
  * start new numbering schema
  * update processing of bit that is deemed holding no entropy by heuristic:
-   XOR it into pool without LSFR and bit rotation (reported and suggested
+   XOR it into pool without LFSR and bit rotation (reported and suggested
    by Kevin Fowler <kevpfowler@gmail.com>)
 

@@ -346,7 +346,30 @@ permanent cutoff already has.
 ## The daemon
 
 With `-DENABLE_RNGD=ON`, `rngd-version` runs `jitterentropy-rngd --version`,
-which needs neither root nor the kernel.
+and `rngd-generate` (`rngd/generate.cmake`) has `--generate` write raw bytes
+and hex digits to a file and to stdout, checks their count and that the log
+stays out of them, that the options it does not go with and `0` are refused,
+that `--output` refuses a symbolic link, a hard link and a FIFO and overwrites
+a file of the caller's own, and that `--status` prints its document. Neither
+needs root or the kernel. `rngd-generate`, and the two tests below, are skipped
+on a machine whose clock the Jitter RNG refuses.
+
+On FreeBSD, NetBSD, OpenBSD and macOS, `rngd-signals` (`rngd/signals.sh`) runs
+the daemon with `--device` on a regular file in place of `/dev/random` and
+checks that SIGUSR1 logs the status at the default verbosity, that SIGUSR2
+writes a seed of 64 bytes, that both sent during the startup wait until the
+daemon runs, that a SIGUSR1 every second does not put off the seeds of a 2 s
+`--interval`, and that SIGTERM ends it with 0. It needs no root either; run as
+root, as in the BSD CI guests, the daemon switches to `nobody` and enters
+Capsicum or `pledge(2)` as in service. Linux has no `--device`: the nix VM
+tests send its daemon the signals, and check that it is not dumpable and holds
+no capability past those it needs.
+
+On the same systems `rngd-pidfile` (`rngd/pidfile.sh`) has the detached daemon
+write its PID file, a second instance naming it refuse to start and a stale one
+be taken over, and checks that a relative path means the directory it started
+in, and that a hard link, a symbolic link or a FIFO in its place ends the start
+with 1 and leaves the file behind it as it was.
 
 ## With no operating system
 

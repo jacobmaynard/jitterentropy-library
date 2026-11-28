@@ -36,33 +36,29 @@
  * DAMAGE.
  */
 
+/* The daemon on every system; jitterentropy-rngd.h has the kernel's part */
+
 #define _GNU_SOURCE
 
 #include <unistd.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <sys/types.h>
-#include <asm/types.h>
 #include <errno.h>
 #include <limits.h>
 #include <string.h>
 #include <stdlib.h>
-#include <stddef.h>
-#include <sys/ioctl.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <sys/utsname.h>
 #include <getopt.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <time.h>
 #include <syslog.h>
-#include <linux/random.h>
-#include <linux/version.h>
 #include <signal.h>
 
-#include "jitterentropy.h"
+#include "jitterentropy-rngd.h"
+
+#define ARRAY_SIZE(a)	(sizeof(a) / sizeof((a)[0]))
 
 static int Verbosity = 0;
 static int force_sp80090b = 0;
@@ -71,10 +67,8 @@ static unsigned int jent_flags_add = 0;
 static int status = 0;
 
 /*
- * When set, log messages are handed to syslog(3) instead of being printed to
- * stdout. This is what makes logging useful for a backgrounded daemon at all:
- * daemonize() redirects stdout and stderr to /dev/null, so without syslog
- * every message is discarded once the daemon detaches.
+ * When set, log messages go to syslog(3) instead of log_stream(). A detached
+ * daemon's stdout and stderr are /dev/null, which would discard them.
  */
 static int use_syslog = 0;
 
@@ -87,108 +81,41 @@ static int foreground = 0;
 
 /*
  * When set, the daemon will exit on any error it encounters. The goal is that
- * a wrapping monitor will pick up the errors and handle it as it sees fit, such
- * as creating audit logs and possibly restart the daemon.
+ * a wrapping monitor will pick up the errors and handle them as it sees fit,
+ * such as creating audit logs and possibly restarting the daemon.
  *
- * The following errors are returned:
- *
- * * EOPNOTSUPP - the Jitter RNG triggered a fatal health test error
- * * Errors reported by IOCTLs of RNDADDENTROPY and RNDRESEEDCRNG to /dev/random
- * * Errors of pselect(2) waiting for the next occasion
- *
- * Every other failure - open(2), the PID file, fork(2), the startup of the
- * Jitter RNG - ends the daemon with 1, with or without this option.
+ * This covers failed reads, injections and the wait, with the status of
+ * rngd_exit_status(). Every other failure ends the daemon with RNGD_EXIT_ERROR
+ * regardless, and a permanent health test failure with RNGD_EXIT_PERMANENT, for
+ * a monitor to tell it from those a restart may mend.
  */
-static int exit_on_error = 0;
+int exit_on_error = 0;
 
 /* --oneshot: seed the kernel once in the foreground and exit */
-static int oneshot = 0;
+int oneshot = 0;
 
 /* Set once the kernel accepted a full injection */
-static int seeded = 0;
+int seeded = 0;
 
-struct kernel_rng {
-	int fd;
-	struct rand_data *ec;
-	struct rand_pool_info *rpi;
-	const char *dev;
-};
+/* --generate: write this many bytes of the Jitter RNG out and exit */
+static unsigned int generate = 0;
+/* --output: the file --generate writes to, stdout without it */
+static const char *output = NULL;
+/* --hex: --generate writes two hex digits per byte */
+static int hex = 0;
 
-static struct kernel_rng Random = {
+struct kernel_rng Random = {
 	/*.fd = */ -1,
 	/*.ec = */ NULL,
-	/*.rpi = */ NULL,
 	/*.dev = */ "/dev/random"
 };
 
-/*
- * handler for /dev/urandom not needed as used IOCTL alters input_pool
-static struct kernel_rng Urandom = {
-	.fd = 0,
-	.ec = NULL,
-	.rpi = NULL,
-	.dev = "/dev/urandom"
-};
-*/
-
 static int Pidfile_fd = -1;
 /* "/var/run/jitterentropy-rngd.pid" */
-static char *Pidfile = NULL;
+static const char *Pidfile = NULL;
 
-static int Entropy_avail_fd = -1;
-static int Entropy_thresh_fd = -1;
-static unsigned int jent_flags = 0;
+unsigned int jent_flags = 0;
 static unsigned int jent_osr = 1;
-
-#define ENTROPYBYTES 32
-#define OVERSAMPLINGFACTOR 2
-/*
- * Amount of data handed to the kernel in one RNDADDENTROPY operation, and thus
- * the size of the payload buffer trailing struct rand_pool_info.
- *
- * This is the single definition of that quantity: the buffer that is allocated,
- * the block of entropy that is gathered and the bound that is enforced before
- * copying into the buffer all have to agree, so they all derive from here.
- */
-#define RNDADDENTROPY_BUFSIZE	(ENTROPYBYTES * OVERSAMPLINGFACTOR)
-/* Total allocation size of struct rand_pool_info including its payload */
-#define RNDADDENTROPY_ALLOCSIZE	(sizeof(struct rand_pool_info) + \
-				 RNDADDENTROPY_BUFSIZE)
-/*
- * After (force reseed wakeups), the installed alarm handler will unconditionally
- * trigger a reseed irrespective of the seed level in two phases. This ensures
- * that new seed is added after every (force reseed wakeups) * (alarm period).
- * PHASE1: 120(force reseed wakeups) * 5(alarm period) == 600s
- * PHASE2: 12(force reseed wakeups) * 50(alarm period) == 600s
- * These are the defaults of --phase1 and --phase2.
- */
-#define FORCE_RESEED_WAKEUPS_PHASE1	120
-#define ALARM_PERIOD_PHASE1	5
-#define FORCE_RESEED_WAKEUPS_PHASE2	12
-#define ALARM_PERIOD_PHASE2	50
-static unsigned int alarm_period[2] = {
-	ALARM_PERIOD_PHASE1, ALARM_PERIOD_PHASE2
-};
-static unsigned int force_reseed_wakeups[2] = {
-	FORCE_RESEED_WAKEUPS_PHASE1, FORCE_RESEED_WAKEUPS_PHASE2
-};
-#define ENTROPYAVAIL "/proc/sys/kernel/random/entropy_avail"
-#define ENTROPYTHRESH "/proc/sys/kernel/random/write_wakeup_threshold"
-#define LRNG_FILE "/proc/lrng_type"
-
-#define JENT_LOG_DEBUG	3
-#define JENT_LOG_VERBOSE	2
-#define JENT_LOG_WARN	1
-#define JENT_LOG_ERR		0
-
-static void install_alarm(unsigned int secs);
-static void dealloc(void);
-static int alloc(void);
-static void dealloc_rng(struct kernel_rng *rng);
-static void dolog(int severity, const char *fmt, ...)
-	__attribute__((format(printf, 2, 3)));
-
-static unsigned long kern_maj = ULONG_MAX, kern_minor, kern_patchlevel;
 
 static void jentrng_versionstring(char *buf, size_t buflen)
 {
@@ -197,95 +124,7 @@ static void jentrng_versionstring(char *buf, size_t buflen)
 		 JENT_MAJVERSION, JENT_MINVERSION, JENT_PATCHLEVEL);
 }
 
-/* Is the LRNG present instead of the legacy /dev/random? */
-static int lrng_present(void)
-{
-	struct stat buf;
-	static int lrng_present = -1;
-
-	if (lrng_present < 0) {
-		int ret = stat(LRNG_FILE, &buf);
-
-		if (ret == -1 && errno == ENOENT)
-			lrng_present = 0;
-		else
-			lrng_present = 1;
-	}
-
-	return lrng_present;
-}
-
-static int get_kernver(void)
-{
-	struct utsname kernel;
-	char *saveptr = NULL;
-	char *res = NULL;
-	unsigned long maj, minor, patchlevel;
-
-	if (kern_maj != ULONG_MAX)
-		return 0;
-
-	if (uname(&kernel))
-		return -errno;
-
-	/*
-	 * Parse into local variables and only publish them once all three
-	 * components were obtained. Otherwise a partial parse would leave
-	 * kern_maj set, which makes all subsequent calls report success while
-	 * kern_minor / kern_patchlevel hold bogus values.
-	 */
-
-	/* 5.11.2 */
-	res = strtok_r(kernel.release, ".", &saveptr);
-	if (!res)
-		goto err;
-	maj = strtoul(res, NULL, 10);
-
-	res = strtok_r(NULL, ".", &saveptr);
-	if (!res)
-		goto err;
-	minor = strtoul(res, NULL, 10);
-
-	res = strtok_r(NULL, ".", &saveptr);
-	if (!res)
-		goto err;
-	patchlevel = strtoul(res, NULL, 10);
-
-	if (maj == ULONG_MAX)
-		goto err;
-
-	kern_maj = maj;
-	kern_minor = minor;
-	kern_patchlevel = patchlevel;
-
-	return 0;
-
-err:
-	dolog(JENT_LOG_WARN, "Could not parse kernel version \"%s\"", kernel.release);
-	return -EFAULT;
-}
-
-/* return true if kernel is greater or equal to given values, otherwise false */
-static int kernver_ge(unsigned int maj, unsigned int minor,
-		      unsigned int patchlevel)
-{
-	if (get_kernver())
-		return 0;
-
-	if (maj < kern_maj)
-		return 1;
-	if (maj == kern_maj) {
-		if (minor < kern_minor)
-			return 1;
-		if (minor == kern_minor) {
-			if (patchlevel <= kern_patchlevel)
-				return 1;
-		}
-	}
-	return 0;
-}
-
-static void usage(void)
+void usage(void)
 {
 	unsigned int ver = jent_version();
 	char version[30];
@@ -293,7 +132,7 @@ static void usage(void)
 	memset(version, 0, sizeof(version));
 	jentrng_versionstring(version, sizeof(version));
 
-	fprintf(stderr, "\njitterentropy rngd feeding entropy to input_pool of Linux RNG\n");
+	fprintf(stderr, "\n%s\n", rngd_os_description);
 	fprintf(stderr, "Version %s\n\n", version);
 	fprintf(stderr, "Reported numeric version number of jent library %u\n\n", ver);
 	fprintf(stderr, "Usage:\n");
@@ -311,18 +150,15 @@ static void usage(void)
 	fprintf(stderr, "\t-I --disable-internal-timer\tAdds JENT_DISABLE_INTERNAL_TIMER to --flags\n");
 	fprintf(stderr, "\t-f --flags\tInteger with flags used to allocate Jitter RNG\n");
 	fprintf(stderr, "\t-o --osr\tInteger with OSR used to allocate Jitter RNG\n");
-	fprintf(stderr, "\t   --phase1 PERIOD:WAKEUPS\tAlarm period in seconds and wakeups until\n");
-	fprintf(stderr, "\t           \tthe forced reseed that ends phase 1 (default %u:%u)\n",
-		ALARM_PERIOD_PHASE1, FORCE_RESEED_WAKEUPS_PHASE1);
-	fprintf(stderr, "\t   --phase2 PERIOD:WAKEUPS\tThe same for every later forced reseed\n");
-	fprintf(stderr, "\t           \t(default %u:%u)\n",
-		ALARM_PERIOD_PHASE2, FORCE_RESEED_WAKEUPS_PHASE2);
 	fprintf(stderr, "\t   --status\tStatus information of the Jitter RNG - invoke with\n");
 	fprintf(stderr, "\t           \tsame flags as used for runtime\n");
 	fprintf(stderr, "\t   --exit-on-error\tCause the daemon to exit on errors\n");
 	fprintf(stderr, "\t   --oneshot\tSeed the kernel once and exit\n");
-	fprintf(stderr, "\nLRNG presence %sdetected\n",
-		lrng_present() ? "" : "not ");
+	fprintf(stderr, "\t-g --generate\tWrite this many random bytes and exit,\n");
+	fprintf(stderr, "\t\t\tseeding nothing\n");
+	fprintf(stderr, "\t   --output\tFile --generate writes to (default stdout)\n");
+	fprintf(stderr, "\t   --hex\t--generate writes hex digits\n");
+	rngd_os_usage();
 	exit(1);
 }
 
@@ -330,14 +166,17 @@ static void usage(void)
  * Convert a command line argument up to the character term into an unsigned
  * int or bail out. Where rest is given, it points behind term.
  */
-static unsigned int parse_uint_until(const char *str, char term,
-				     const char **rest)
+unsigned int parse_uint_until(const char *str, char term, const char **rest)
 {
 	char *endptr = NULL;
 	unsigned long val;
 
 	errno = 0;
 	val = strtoul(str, &endptr, 10);
+
+	/* strtoul() negates a sign, which would wrap to a huge value */
+	if (strchr(str, '-'))
+		usage();
 
 	/* Reject empty strings, trailing garbage and out-of-range values */
 	if (errno || endptr == str || *endptr != term)
@@ -352,155 +191,73 @@ static unsigned int parse_uint_until(const char *str, char term,
 	return (unsigned int)val;
 }
 
-static unsigned int parse_uint(const char *str)
+unsigned int parse_uint(const char *str)
 {
 	return parse_uint_until(str, '\0', NULL);
 }
 
-/* PERIOD:WAKEUPS of --phase1 / --phase2, zero would stop the alarm */
-static void parse_phase(const char *str, unsigned int phase)
-{
-	unsigned int period = parse_uint_until(str, ':', &str);
-	unsigned int wakeups = parse_uint(str);
+/* The long options without a short one, below those of RNGD_OS_OPT */
+enum {
+	OPT_VERSION = 256,
+	OPT_STATUS,
+	OPT_EXIT_ON_ERROR,
+	OPT_FIPS,
+	OPT_ONESHOT,
+	OPT_OUTPUT,
+	OPT_HEX,
+};
 
-	if (!period || !wakeups)
-		usage();
-	alarm_period[phase] = period;
-	force_reseed_wakeups[phase] = wakeups;
-}
+static const struct option rngd_options[] = {
+	{"verbose", 0, 0, 'v'},
+	{"pid", 1, 0, 'p'},
+	{"help", 0, 0, 'h'},
+	{"version", 0, 0, OPT_VERSION},
+	{"sp800-90b", 0, 0, 's'},
+	{"flags", 1, 0, 'f'},
+	{"osr", 1, 0, 'o'},
+	{"status", 0, 0, OPT_STATUS},
+	{"exit-on-error", 0, 0, OPT_EXIT_ON_ERROR},
+	{"syslog", 0, 0, 'l'},
+	{"foreground", 0, 0, 'F'},
+	{"ntg1", 0, 0, 'n'},
+	{"force-internal-timer", 0, 0, 'i'},
+	{"disable-internal-timer", 0, 0, 'I'},
+	{"fips", 0, 0, OPT_FIPS},
+	{"oneshot", 0, 0, OPT_ONESHOT},
+	{"generate", 1, 0, 'g'},
+	{"output", 1, 0, OPT_OUTPUT},
+	{"hex", 0, 0, OPT_HEX},
+};
+
+/* Room for the daemon's options and the operating system's */
+#define MAX_OPTIONS	32
 
 static void parse_opts(int argc, char *argv[])
 {
-	int c = 0;
+	struct option opts[MAX_OPTIONS + 1];
+	char optstring[64];
 	char version[30];
+	size_t n = 0, i;
+	int c = 0;
+
+	for (i = 0; i < ARRAY_SIZE(rngd_options); i++)
+		opts[n++] = rngd_options[i];
+	for (i = 0; rngd_os_options[i].name; i++) {
+		if (n == MAX_OPTIONS) {
+			fprintf(stderr, "More options than MAX_OPTIONS\n");
+			exit(1);
+		}
+		opts[n++] = rngd_os_options[i];
+	}
+	memset(&opts[n], 0, sizeof(opts[n]));
+	snprintf(optstring, sizeof(optstring), "svp:hf:o:lFniIg:%s",
+		 rngd_os_optstring);
 
 	while (1) {
-		int opt_index = 0;
-		static struct option opts[] = {
-			{"verbose", 0, 0, 0},
-			{"pid", 1, 0, 0},
-			{"help", 0, 0, 0},
-			{"version", 0, 0, 0},
-			{"sp800-90b", 0, 0, 0},
-			{"flags", 1, 0, 0},
-			{"osr", 1, 0, 0},
-			{"status", 0, 0, 0},
-			{"exit-on-error", 0, 0, 0},
-			{"syslog", 0, 0, 0},
-			{"foreground", 0, 0, 0},
-			{"ntg1", 0, 0, 0},
-			{"force-internal-timer", 0, 0, 0},
-			{"disable-internal-timer", 0, 0, 0},
-			{"fips", 0, 0, 0},
-			{"phase1", 1, 0, 0},
-			{"phase2", 1, 0, 0},
-			{"oneshot", 0, 0, 0},
-			{0, 0, 0, 0}
-		};
-		c = getopt_long(argc, argv, "svp:hf:o:lFniI", opts, &opt_index);
+		c = getopt_long(argc, argv, optstring, opts, NULL);
 		if (-1 == c)
 			break;
 		switch (c) {
-		case 0:
-			switch (opt_index) {
-
-			/* verbose */
-			case 0:
-				Verbosity++;
-				break;
-
-			/* pid */
-			case 1:
-				Pidfile = optarg;
-				break;
-
-			/* help */
-			case 2:
-				usage();
-				break;
-
-			/* version */
-			case 3:
-				jentrng_versionstring(version, sizeof(version));
-				fprintf(stderr, "Version %s\n", version);
-				fprintf(stderr, "Version Jitterentropy Core %u\n", jent_version());
-				exit(0);
-				break;
-
-			/* sp800-90b */
-			case 4:
-				force_sp80090b = 1;
-				break;
-
-			/* flags */
-			case 5:
-				jent_flags = parse_uint(optarg);
-				break;
-
-			/* osr */
-			case 6:
-				jent_osr = parse_uint(optarg);
-				break;
-
-			/* status */
-			case 7:
-				status = 1;
-				break;
-
-			/* exit-on-error */
-			case 8:
-				exit_on_error = 1;
-				break;
-
-			/* syslog */
-			case 9:
-				use_syslog = 1;
-				break;
-
-			/* foreground */
-			case 10:
-				foreground = 1;
-				break;
-
-			/* ntg1 */
-			case 11:
-				jent_flags_add |= JENT_NTG1;
-				break;
-
-			/* force-internal-timer */
-			case 12:
-				jent_flags_add |= JENT_FORCE_INTERNAL_TIMER;
-				break;
-
-			/* disable-internal-timer */
-			case 13:
-				jent_flags_add |= JENT_DISABLE_INTERNAL_TIMER;
-				break;
-
-			/* fips */
-			case 14:
-				jent_flags_add |= JENT_FORCE_FIPS;
-				break;
-
-			/* phase1 */
-			case 15:
-				parse_phase(optarg, 0);
-				break;
-
-			/* phase2 */
-			case 16:
-				parse_phase(optarg, 1);
-				break;
-
-			/* oneshot */
-			case 17:
-				oneshot = 1;
-				break;
-
-			default:
-				usage();
-			}
-			break;
 		case 'v':
 			Verbosity++;
 			break;
@@ -510,8 +267,26 @@ static void parse_opts(int argc, char *argv[])
 		case 'h':
 			usage();
 			break;
+		case OPT_VERSION:
+			jentrng_versionstring(version, sizeof(version));
+			fprintf(stderr, "Version %s\n", version);
+			fprintf(stderr, "Version Jitterentropy Core %u\n", jent_version());
+			exit(0);
+			break;
 		case 's':
 			force_sp80090b = 1;
+			break;
+		case 'f':
+			jent_flags = parse_uint(optarg);
+			break;
+		case 'o':
+			jent_osr = parse_uint(optarg);
+			break;
+		case OPT_STATUS:
+			status = 1;
+			break;
+		case OPT_EXIT_ON_ERROR:
+			exit_on_error = 1;
 			break;
 		case 'l':
 			use_syslog = 1;
@@ -528,16 +303,36 @@ static void parse_opts(int argc, char *argv[])
 		case 'I':
 			jent_flags_add |= JENT_DISABLE_INTERNAL_TIMER;
 			break;
-		case 'f':
-			jent_flags = parse_uint(optarg);
+		case OPT_FIPS:
+			jent_flags_add |= JENT_FORCE_FIPS;
 			break;
-		case 'o':
-			jent_osr = parse_uint(optarg);
+		case OPT_ONESHOT:
+			oneshot = 1;
+			break;
+		case 'g':
+			generate = parse_uint(optarg);
+			if (!generate)
+				usage();
+			break;
+		case OPT_OUTPUT:
+			output = optarg;
+			break;
+		case OPT_HEX:
+			hex = 1;
+			break;
+		case '?':
+			usage();
 			break;
 		default:
-			usage();
+			rngd_os_parse(c, optarg);
 		}
 	}
+
+	/* --generate is a run of its own, which --output and --hex shape */
+	if ((output || hex) && !generate)
+		usage();
+	if (generate && (oneshot || status))
+		usage();
 
 	jent_flags |= jent_flags_add;
 }
@@ -546,20 +341,21 @@ static void parse_opts(int argc, char *argv[])
 #define COL_RESET	"\033[0m"
 #define COL_DIM		"\033[2m"
 #define COL_CYAN	"\033[36m"
+#define COL_GREEN	"\033[32m"
 #define COL_YELLOW	"\033[33m"
 #define COL_RED		"\033[1;31m"
 
 static int use_color = 0;
 
+/* The log unless --syslog: stdout, or stderr if --generate's bytes take it */
+static FILE *log_stream(void)
+{
+	return generate ? stderr : stdout;
+}
+
 /*
- * Determine whether the log may carry ANSI escape sequences.
- *
- * Colors are only emitted when stdout is a terminal that is expected to
- * interpret them. Writing escape sequences into a file or a pipe would corrupt
- * the log for anything that later reads it, which is why this is detected
- * rather than enabled unconditionally.
- *
- * This is re-evaluated after daemonize() redirects stdout to /dev/null.
+ * Colors only on a terminal expected to interpret them: escape sequences would
+ * corrupt a file or a pipe for anything that later reads it.
  */
 static void detect_color(void)
 {
@@ -568,7 +364,7 @@ static void detect_color(void)
 	use_color = 0;
 
 	/* Escape sequences are meaningless unless a terminal reads them */
-	if (!isatty(STDOUT_FILENO))
+	if (!isatty(fileno(log_stream())))
 		return;
 
 	/* Honour the NO_COLOR convention, see https://no-color.org/ */
@@ -616,9 +412,8 @@ unknown:
 	snprintf(buf, buflen, "<no timestamp>");
 }
 
-static void dolog(int severity, const char *fmt, ...)
+static void vdolog(int severity, const char *fmt, va_list args)
 {
-	va_list args;
 	char msg[1024];
 	const char *sev, *col;
 	char now[32];
@@ -626,9 +421,7 @@ static void dolog(int severity, const char *fmt, ...)
 	if (severity <= Verbosity) {
 		int prio;
 
-		va_start(args, fmt);
 		vsnprintf(msg, sizeof(msg), fmt, args);
-		va_end(args);
 
 		switch (severity) {
 		case JENT_LOG_DEBUG:
@@ -651,6 +444,11 @@ static void dolog(int severity, const char *fmt, ...)
 			col = COL_RED;
 			prio = LOG_ERR;
 			break;
+		case JENT_LOG_NOTICE:
+			sev = "Notice";
+			col = COL_GREEN;
+			prio = LOG_NOTICE;
+			break;
 		default:
 			sev = "Unknown";
 			col = COL_RESET;
@@ -670,15 +468,28 @@ static void dolog(int severity, const char *fmt, ...)
 			logtime(now, sizeof(now));
 
 			if (use_color) {
-				printf("[%s%s%s - jitterentropy-rngd - %s%s%s] %s\n",
-				       COL_DIM, now, COL_RESET,
-				       col, sev, COL_RESET, msg);
+				fprintf(log_stream(),
+					"[%s%s%s - jitterentropy-rngd - %s%s%s] %s\n",
+					COL_DIM, now, COL_RESET,
+					col, sev, COL_RESET, msg);
 			} else {
-				printf("[%s - jitterentropy-rngd - %s] %s\n",
-				       now, sev, msg);
+				fprintf(log_stream(),
+					"[%s - jitterentropy-rngd - %s] %s\n",
+					now, sev, msg);
 			}
+			/* Fully buffered on a pipe, such as the journal's */
+			fflush(log_stream());
 		}
 	}
+}
+
+void dolog(int severity, const char *fmt, ...)
+{
+	va_list args;
+
+	va_start(args, fmt);
+	vdolog(severity, fmt, args);
+	va_end(args);
 
 	if (JENT_LOG_ERR == severity) {
 		dealloc();
@@ -686,176 +497,73 @@ static void dolog(int severity, const char *fmt, ...)
 	}
 }
 
-static inline void memset_secure(void *s, int c, size_t n)
+/* The RNGD_EXIT_* of the errno @err */
+int rngd_exit_status(int err)
 {
-	memset(s, c, n);
-	__asm__ __volatile__("" : : "r" (s) : "memory");
+	switch (err) {
+	case EIO:
+		return RNGD_EXIT_EIO;
+	case EINVAL:
+		return RNGD_EXIT_EINVAL;
+	case EPERM:
+	case EACCES:
+		return RNGD_EXIT_EPERM;
+	default:
+		return RNGD_EXIT_ERROR;
+	}
 }
 
-/*******************************************************************
- * service manager notification
- *******************************************************************/
-
-/*
- * Send a status notification to the service manager following the protocol
- * documented in sd_notify(3): a single datagram written to the AF_UNIX socket
- * named by the NOTIFY_SOCKET environment variable.
- *
- * The protocol is implemented directly rather than by linking against
- * libsystemd. The daemon is started very early during boot, deliberately
- * depends on almost nothing, and must keep building on systems without
- * systemd - all of which a library dependency would work against.
- *
- * If NOTIFY_SOCKET is not set, no service manager is waiting for us and the
- * call does nothing. Failures are logged but never fatal: not being able to
- * talk to the service manager is no reason to stop delivering entropy.
- */
-static void notify_service_manager(const char *state)
+/* An error that ends the daemon with a status other than dolog()'s 1 */
+void dolog_exit(int exit_status, const char *fmt, ...)
 {
-	const char *socket_path = getenv("NOTIFY_SOCKET");
-	struct sockaddr_un addr;
-	size_t path_len;
-	int fd;
+	va_list args;
 
-	if (!socket_path)
-		return;
+	va_start(args, fmt);
+	vdolog(JENT_LOG_ERR, fmt, args);
+	va_end(args);
 
-	path_len = strlen(socket_path);
-	if (0 == path_len || path_len > sizeof(addr.sun_path)) {
-		dolog(JENT_LOG_WARN,
-		      "NOTIFY_SOCKET holds an unusable path of %zu bytes",
-		      path_len);
-		return;
-	}
-
-	fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-	if (0 > fd) {
-		dolog(JENT_LOG_WARN, "Cannot create notification socket: %s",
-		      strerror(errno));
-		return;
-	}
-
-	memset(&addr, 0, sizeof(addr));
-	addr.sun_family = AF_UNIX;
-	memcpy(addr.sun_path, socket_path, path_len);
-
-	/*
-	 * A leading '@' denotes a socket in the abstract namespace, whose name
-	 * begins with a NULL byte instead. The length passed to sendto(2) must
-	 * then cover exactly the name, without a terminating NULL byte.
-	 */
-	if ('@' == addr.sun_path[0])
-		addr.sun_path[0] = '\0';
-
-	if (0 > sendto(fd, state, strlen(state), MSG_NOSIGNAL,
-		       (struct sockaddr *)&addr,
-		       (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
-				   path_len))) {
-		dolog(JENT_LOG_WARN, "Cannot notify service manager: %s",
-		      strerror(errno));
-	} else {
-		dolog(JENT_LOG_DEBUG, "Notified service manager: %s", state);
-	}
-
-	close(fd);
-}
-
-/*
- * Report readiness once. The daemon is only truly operational after it has
- * seeded the kernel for the first time, so this is deliberately not called at
- * startup - a service ordered after us can then rely on the kernel having been
- * seeded by the time it runs.
- */
-static void notify_ready(void)
-{
-	static int notified = 0;
-
-	if (notified)
-		return;
-
-	notified = 1;
-	notify_service_manager("READY=1");
+	dealloc();
+	exit(exit_status);
 }
 
 /*******************************************************************
  * entropy handler functions
  *******************************************************************/
 
-static ssize_t write_random(struct kernel_rng *rng, char *buf, size_t len,
-			    size_t entropy_bytes, int force_reseed)
+/* The status of @ec, taken @when, by line: it exceeds a single message */
+static void log_status(struct rand_data *ec, const char *when, int severity)
 {
-	ssize_t written = 0;
-	int ret;
+	char buf[4096], *line, *saveptr = NULL;
 
-	if (len > SSIZE_MAX)
-		return -EOVERFLOW;
+	if (severity > Verbosity)
+		return;
 
-	/*
-	 * rpi->buf is allocated with exactly RNDADDENTROPY_BUFSIZE bytes -
-	 * guard the memcpy below against a caller asking for more.
-	 */
-	if (len > RNDADDENTROPY_BUFSIZE) {
-		dolog(JENT_LOG_WARN, "Injection of %zu bytes requested, buffer holds only %u bytes",
-		      len, (unsigned int)RNDADDENTROPY_BUFSIZE);
-		return -EOVERFLOW;
+	if (jent_status(ec, buf, sizeof(buf))) {
+		dolog(JENT_LOG_WARN, "Cannot obtain the status of the Jitter RNG");
+		return;
 	}
 
-	 /* value is in bits */
-	rng->rpi->entropy_count = (int)(entropy_bytes * 8);
-	rng->rpi->buf_size = (int)len;
-	memcpy(rng->rpi->buf, buf, len);
+	dolog(severity, "Status of the Jitter RNG %s:", when);
+	for (line = strtok_r(buf, "\n", &saveptr); line;
+	     line = strtok_r(NULL, "\n", &saveptr))
+		dolog(severity, "%s", line);
+}
 
-	ret = ioctl(rng->fd, RNDADDENTROPY, rng->rpi);
-	if (0 > ret) {
-		int errsv = errno;
-
-		dolog(JENT_LOG_WARN, "Error injecting entropy: %s", strerror(errsv));
-		return -errsv;
-	} else {
-		dolog(JENT_LOG_DEBUG, "Injected %zu bytes with an entropy count of %zu bytes of entropy",
-		      len, entropy_bytes);
-		written = (ssize_t)len;
+/* SIGUSR1: the status of the Jitter RNG, whatever the verbosity */
+void process_status(void)
+{
+	if (!Random.ec) {
+		dolog(JENT_LOG_NOTICE, "No Jitter RNG to report the status of: its re-initialization failed");
+		return;
 	}
-
-	rng->rpi->entropy_count = 0;
-	rng->rpi->buf_size = 0;
-	memset(rng->rpi->buf, 0, len);
-
-	/*
-	 * The LRNG does not require this IOCTL as the reseed is automatically
-	 * triggered.
-	 */
-	if (force_reseed && !lrng_present()) {
-		if (ioctl(rng->fd, RNDRESEEDCRNG) < 0) {
-			static int logged = 0;
-			int errsv = errno;
-
-			/*
-			 * A kernel before 4.17 has no such ioctl: the data is
-			 * injected, only the reseed is left to the kernel.
-			 */
-			if (errsv == EINVAL)
-				goto out;
-
-			written = -errsv;
-			if (!logged) {
-				dolog(JENT_LOG_WARN,
-				      "Error triggering a reseed of the kernel DRNG: %s",
-				      strerror(errsv));
-				logged = 1;
-			}
-		} else {
-			dolog(JENT_LOG_DEBUG, "Reseeding of kernel DRNG triggered");
-		}
-	}
-
-out:
-	return written;
+	log_status(Random.ec, "on SIGUSR1", JENT_LOG_NOTICE);
 }
 
 static ssize_t read_jent(struct kernel_rng *rng, char *buf, size_t buflen)
 {
-	ssize_t ret;
+	unsigned int reinits = rng->ec ?
+		jent_entropy_collector_reinitializations(rng->ec) : 0;
+	ssize_t ret, err = -EIO;
 
 	/*
 	 *jent_read_entropy_safe implies a changing H_submitter which is not
@@ -866,80 +574,56 @@ static ssize_t read_jent(struct kernel_rng *rng, char *buf, size_t buflen)
 	else
 		ret = jent_read_entropy_safe(&rng->ec, buf, buflen);
 
+	/* jent_read_entropy_safe() replaces the collector to recover */
+	if (rng->ec &&
+	    jent_entropy_collector_reinitializations(rng->ec) != reinits)
+		log_status(rng->ec, "after it re-initialized itself",
+			   JENT_LOG_VERBOSE);
+
 	if (ret >= 0)
 		return ret;
 
+	switch (ret) {
+	/*
+	 * The noise source must not be used any more: a re-initialization would
+	 * restart the health tests and carry on past the failure.
+	 */
+	case JENT_ERR_RCT_PERMANENT:
+	case JENT_ERR_APT_PERMANENT:
+	case JENT_ERR_LAG_PERMANENT:
+	case JENT_ERR_RCT_MEM_PERMANENT:
+		dolog_exit(RNGD_EXIT_PERMANENT,
+			   "Permanent health test failure of the Jitter RNG (error code %zd): it must not be used any more",
+			   ret);
+	case JENT_ERR_EINVAL:
+	case JENT_ERR_NOTIME:
+		err = -EINVAL;
+		break;
+	default:
+		break;
+	}
+
 	dolog(JENT_LOG_WARN, "Cannot read entropy");
 
-	return -EOPNOTSUPP;
+	return err;
 }
+
+/* Whether the last gather_entropy() failed at the Jitter RNG, not the kernel */
+static int read_failed = 0;
 
 static ssize_t gather_entropy(struct kernel_rng *rng)
 {
-	sigset_t blocking_set, previous_set;
-/*
- * Maximum numbers of blocks is determined by numbers of reseed IOCTLs: if
- * the reseed IOCTL is used, we call ceil(256 / 80) numbers of IOCTLs. As
- * each IOCTL may drain the entropy pool by 256 bits, we need to ensure that
- * after the numbers of IOCTLs, we finally inject more blocks than the numbers
- * of IOCTLs into the input_pool. Otherwise the entropy estimator will never
- * rise and we encounter an endless loop.
- */
-#define ENTBLOCKS	(4 + 2 + 1)
-	char buf[(RNDADDENTROPY_BUFSIZE * ENTBLOCKS)];
-	const size_t buflen = RNDADDENTROPY_BUFSIZE;
+	char buf[INJECT_BYTES];
+	const size_t buflen = sizeof(buf);
 	ssize_t ret = 0;
 
-	sigemptyset(&previous_set);
-	sigemptyset(&blocking_set);
-	sigaddset(&blocking_set, SIGALRM);
+	ret = read_jent(rng, buf, buflen);
+	read_failed = ret < 0;
+	if (read_failed)
+		goto out;
 
-	sigprocmask(SIG_BLOCK, &blocking_set, &previous_set);
-
-	if (lrng_present()) {
-		/*
-		 * The LRNG operates fully 90B compliant, no special handling
-		 * is necessary.
-		 */
-		ret = read_jent(rng, buf, buflen);
-		if (ret < 0)
-			goto out;
-
-		dolog(JENT_LOG_DEBUG, "LRNG: Inject %zu bits of data with %zd bits of entropy into BLAKE2s state",
-		      buflen << 3, ret << 3);
-
-		/*
-		 * Write the entropy, LRNG seeds automatically - the Jitter RNG
-		 * provides full entropy so, we tell the Linux RNG the amount of
-		 * entropy.
-		 */
-		ret = write_random(rng, buf, buflen, (size_t)ret, 0);
-	} else {
-		if (!kernver_ge(5, 18, 0)) {
-			static int reported = 0;
-
-			if (!reported) {
-				dolog(JENT_LOG_WARN, "Kernel older than 5.18 detected - DRT.1 status unclear");
-				reported = 1;
-			}
-		}
-
-		/*
-		 * AIS 20/31 DRT.1, no special handling is necessary.
-		 */
-		ret = read_jent(rng, buf, buflen);
-		if (ret < 0)
-			goto out;
-
-		dolog(JENT_LOG_DEBUG, "Linux kernel >= 5.18: Inject %zu bits of data with %zd bits of entropy into BLAKE2s state",
-		      buflen << 3, ret << 3);
-
-		/*
-		 * Write the entropy and trigger reseed - the Jitter RNG provides
-		 * full entropy so, we tell the Linux RNG the amount of entropy.
-		 */
-		ret = write_random(rng, buf, buflen, (size_t)ret, 1);
-	}
+	/* Full entropy, where the kernel's interface takes a count at all */
+	ret = rngd_os_inject(rng, buf, buflen, (size_t)ret);
 
 	if (ret >= 0 && buflen != (size_t)ret) {
 		dolog(JENT_LOG_WARN, "Injected %zd bytes into %s, expected %zu",
@@ -953,10 +637,8 @@ out:
 	if (exit_on_error && ret < 0) {
 		/* We now exit as requested by caller */
 		dealloc();
-		exit((int)-ret);
+		exit(rngd_exit_status((int)-ret));
 	}
-
-	sigprocmask(SIG_SETMASK, &previous_set, NULL);
 
 	/*
 	 * A full injection means the kernel has been seeded. Announcing
@@ -966,65 +648,81 @@ out:
 	 * whenever it eventually happens.
 	 */
 	if (ret > 0) {
+		/* At any verbosity: else a working daemon logs nothing. */
+		if (!seeded)
+			dolog(JENT_LOG_NOTICE, "First seed: %zd bytes reached %s",
+			      ret, rng->dev);
 		seeded = 1;
-		notify_ready();
+		rngd_os_seeded();
 	}
 
 	return ret;
 }
 
 /*
- * Number of times the Jitter RNG is torn down and re-initialized when the
- * gathering of entropy reports an error.
+ * Number of times the gathering of entropy is tried again after an error.
  *
  * The retry has to be bounded: an error that does not heal (say, the
  * RNDADDENTROPY IOCTL being rejected) would otherwise make the caller spin in
- * a tight loop, burning a CPU indefinitely while re-allocating the entropy
- * collector on every iteration.
+ * a tight loop, burning a CPU indefinitely.
  */
 #define GATHER_RETRIES	5
 
 /*
- * A fresh Jitter RNG for gather_entropy_retry(): the startup test again and a
- * new collector. The device, the entropy files and the PID file with its lock
- * stay. A failure is a warning, not dolog(JENT_LOG_ERR), which would end the
- * daemon: the caller retries or waits for the next occasion, and
- * gather_entropy() reports the missing collector as a failed read until then.
+ * The startup test and a new collector in @rng: 0, or a failure logged at
+ * @severity. @when labels the status logged of the new Jitter RNG.
  */
-static int realloc_jent(struct kernel_rng *rng)
+static int start_jent(struct kernel_rng *rng, int severity, const char *when)
 {
-	int ret;
+	int ret = jent_entropy_init_ex(jent_osr, jent_flags);
 
-	if (NULL != rng->ec) {
-		jent_entropy_collector_free(rng->ec);
-		rng->ec = NULL;
-	}
-
-	ret = jent_entropy_init_ex(jent_osr, jent_flags);
 	if (ret) {
-		dolog(JENT_LOG_WARN, "The initialization of CPU Jitter RNG failed with error code %d",
+		dolog(severity, "The initialization of CPU Jitter RNG failed with error code %d",
 		      ret);
 		return -EAGAIN;
 	}
 
 	rng->ec = jent_entropy_collector_alloc(jent_osr, jent_flags);
 	if (!rng->ec) {
-		dolog(JENT_LOG_WARN, "Allocation of entropy collector failed");
+		dolog(severity, "Allocation of entropy collector failed");
 		return -EAGAIN;
 	}
+	log_status(rng->ec, when, JENT_LOG_VERBOSE);
 
 	return 0;
 }
 
-static ssize_t gather_entropy_retry(struct kernel_rng *rng)
+/*
+ * A fresh Jitter RNG for gather_entropy_retry(). A failure only warns: the
+ * caller retries, and the missing collector is a failed read until then.
+ */
+static int realloc_jent(struct kernel_rng *rng)
 {
+	if (NULL != rng->ec) {
+		jent_entropy_collector_free(rng->ec);
+		rng->ec = NULL;
+	}
+
+	return start_jent(rng, JENT_LOG_WARN, "after its re-initialization");
+}
+
+ssize_t gather_entropy_retry(struct kernel_rng *rng)
+{
+	/* Set while no injection succeeds, for the log to tell it once */
+	static int failing = 0;
 	unsigned int i;
 	ssize_t written = gather_entropy(rng);
 
 	for (i = 0; written < 0 && i < GATHER_RETRIES; i++) {
-		dolog(JENT_LOG_DEBUG, "Re-initializing the Jitter RNG");
-		if (realloc_jent(rng))
-			continue;
+		/*
+		 * A new instance mends a read, not what the kernel refused,
+		 * and would give up what the health tests raised.
+		 */
+		if (read_failed) {
+			dolog(JENT_LOG_DEBUG, "Re-initializing the Jitter RNG");
+			if (realloc_jent(rng))
+				continue;
+		}
 
 		written = gather_entropy(rng);
 	}
@@ -1032,9 +730,14 @@ static ssize_t gather_entropy_retry(struct kernel_rng *rng)
 	if (written < 0) {
 		struct timespec delay;
 
-		dolog(JENT_LOG_WARN,
+		/*
+		 * Warnings are hidden by default, but the daemon seeds nothing:
+		 * a notice, only once as this repeats.
+		 */
+		dolog(failing ? JENT_LOG_WARN : JENT_LOG_NOTICE,
 		      "Gathering of entropy still failing after %u retries",
 		      GATHER_RETRIES);
+		failing = 1;
 
 		/*
 		 * Back off before returning to the caller so that a permanent
@@ -1043,53 +746,32 @@ static ssize_t gather_entropy_retry(struct kernel_rng *rng)
 		delay.tv_sec = 1;
 		delay.tv_nsec = 0;
 		nanosleep(&delay, NULL);
+	} else if (failing) {
+		dolog(JENT_LOG_NOTICE, "Gathering of entropy works again");
+		failing = 0;
 	}
 
 	return written;
 }
 
-/* The value of an entropy file, or -1 where it cannot be read. */
-static int read_entropy_value(int fd)
+/* The seed of an occasion, for the log at -vv */
+void seed_random(void)
 {
-	ssize_t data = 0;
-	/* Room for the largest value ("4096") plus the trailing NULL byte */
-	char buf[8];
-	char *endptr = NULL;
-	long entropy = 0;
+	ssize_t written = gather_entropy_retry(&Random);
 
-	data = read(fd, buf, sizeof(buf) - 1);
-	lseek(fd, 0, SEEK_SET);
+	dolog(JENT_LOG_VERBOSE, "%zd bytes written to %s", written, Random.dev);
+}
 
-	if (0 > data) {
-		dolog(JENT_LOG_WARN, "Error reading data from entropy fd: %s",
-		      strerror(errno));
-		return -1;
-	}
-	if (0 == data) {
-		dolog(JENT_LOG_WARN, "Could not read data from entropy fd");
-		return -1;
-	}
+/* SIGUSR2: a seed now, its outcome logged whatever the verbosity */
+void process_reseed(void)
+{
+	ssize_t written = gather_entropy_retry(&Random);
 
-	/*
-	 * read(2) does not NULL-terminate - do it here, as the conversion
-	 * below would otherwise read beyond the buffer.
-	 */
-	buf[data] = '\0';
-
-	errno = 0;
-	entropy = strtol(buf, &endptr, 10);
-	if (errno || endptr == buf) {
-		dolog(JENT_LOG_WARN, "Cannot parse value read from entropy fd");
-		return -1;
-	}
-
-	if (0 > entropy || 4096 < entropy) {
-		dolog(JENT_LOG_WARN, "Entropy read from entropy fd (%ld) is outside of range",
-		      entropy);
-		return -1;
-	}
-
-	return (int)entropy;
+	if (written > 0)
+		rngd_os_reseeded(written);
+	else
+		dolog(JENT_LOG_NOTICE, "The seed SIGUSR2 asked for failed: %zd",
+		      written);
 }
 
 /*******************************************************************
@@ -1097,26 +779,11 @@ static int read_entropy_value(int fd)
  *******************************************************************/
 
 /*
- * Signal handlers must restrict themselves to the functions listed as
- * async-signal-safe in POSIX.1 signal-safety(7). Writing a flag of type
- * volatile sig_atomic_t is permitted, so the handlers below do nothing but
- * that - the actual work is carried out by the process_*() counterparts
- * invoked from the main loop in select_fd().
- *
- * The previous implementation performed the entire entropy gathering from
- * within the handler, which calls printf(3), malloc(3) and free(3). Should
- * such a signal arrive while the interrupted code holds the malloc arena lock
- * or is in the middle of a stdio operation, the daemon deadlocks or corrupts
- * its heap.
+ * Signal handlers may only call async-signal-safe functions, see
+ * signal-safety(7), so they do nothing but set a volatile sig_atomic_t flag.
+ * The process_*() counterparts do the work, from the loop of rngd_os_run().
  */
-static volatile sig_atomic_t Alarm_pending = 0;
-static volatile sig_atomic_t Term_pending = 0;
-
-static void sig_entropy_avail(int sig)
-{
-	(void)sig;
-	Alarm_pending = 1;
-}
+volatile sig_atomic_t Term_pending = 0;
 
 /* terminate the daemon cleanly */
 static void sig_term(int sig)
@@ -1125,55 +792,10 @@ static void sig_term(int sig)
 	Term_pending = 1;
 }
 
-/*
- * Wakeup and check entropy_avail -- this covers the drain of entropy
- * from the nonblocking_pool via get_random_bytes
- */
-static void process_alarm(void)
-{
-	int entropy = 0, thresh = 0;
-	ssize_t written = 0;
-	static unsigned int phase = 0;
-	static unsigned int wakeups = 0;
-
-	dolog(JENT_LOG_VERBOSE, "Wakeup call for alarm on %s", ENTROPYAVAIL);
-
-	if (++wakeups >= force_reseed_wakeups[phase]) {
-		wakeups = 0;
-		phase = 1;
-		dolog(JENT_LOG_DEBUG, "Force reseed");
-		written = gather_entropy_retry(&Random);
-		dolog(JENT_LOG_VERBOSE, "%zd bytes written to /dev/random", written);
-		goto out;
-	}
-
-	entropy = read_entropy_value(Entropy_avail_fd);
-	thresh = read_entropy_value(Entropy_thresh_fd);
-
-	/* An empty pool is the case to act on, not an error. */
-	if (0 > entropy || 0 >= thresh)
-		goto out;
-	if (entropy >= thresh) {
-		dolog(JENT_LOG_DEBUG, "Sufficient entropy %d available", entropy);
-		goto out;
-	}
-	dolog(JENT_LOG_DEBUG, "Insufficient entropy %d available (threshold %d)",
-	      entropy, thresh);
-	written = gather_entropy_retry(&Random);
-	dolog(JENT_LOG_VERBOSE, "%zd bytes written to /dev/random", written);
-out:
-	install_alarm(alarm_period[phase]);
-	return;
-}
-
 /* Deferred clean shutdown - does not return */
-static void process_term(void)
+void process_term(void)
 {
-	dolog(JENT_LOG_DEBUG, "Shutting down cleanly");
-
-	/* Prevent the alarm from interfering with the shutdown */
-	alarm(0);
-	signal(SIGALRM, SIG_IGN);
+	dolog(JENT_LOG_NOTICE, "Shutting down cleanly");
 
 	dealloc();
 
@@ -1184,93 +806,12 @@ static void process_term(void)
 }
 
 /*
- * Wakeup on insufficient entropy on /dev/random
- */
-static void select_fd(void)
-{
-	fd_set fds;
-	int ret = 0;
-	ssize_t written = 0;
-	sigset_t blocked, unblocked;
-
-	sigemptyset(&blocked);
-	sigaddset(&blocked, SIGALRM);
-	sigaddset(&blocked, SIGHUP);
-	sigaddset(&blocked, SIGINT);
-	sigaddset(&blocked, SIGQUIT);
-	sigaddset(&blocked, SIGTERM);
-
-	while (1) {
-		/*
-		 * Block the signals that drive the daemon for the duration of
-		 * the flag test and the wait, and hand the previous - i.e.
-		 * unblocked - mask to pselect(2). pselect restores that mask
-		 * for as long as it waits and re-blocks before returning, so
-		 * the test below and going to sleep are one atomic operation.
-		 *
-		 * Without this, a signal arriving between the test and the
-		 * wait would set its flag, be gone by the time we sleep, and
-		 * leave the daemon blocked until the next unrelated wakeup -
-		 * on current kernels /dev/random never becomes writable, so a
-		 * missed alarm would stall the daemon indefinitely.
-		 *
-		 * The window is kept narrow on purpose: the signals stay
-		 * unblocked while entropy is gathered below, so a termination
-		 * request is recorded the moment it arrives.
-		 */
-		sigprocmask(SIG_BLOCK, &blocked, &unblocked);
-
-		if (Term_pending) {
-			sigprocmask(SIG_SETMASK, &unblocked, NULL);
-			process_term();
-			/* NOTREACHED */
-		}
-
-		if (Alarm_pending) {
-			Alarm_pending = 0;
-			sigprocmask(SIG_SETMASK, &unblocked, NULL);
-			process_alarm();
-			continue;
-		}
-
-		FD_ZERO(&fds);
-		dolog(JENT_LOG_DEBUG, "Polling /dev/random");
-		FD_SET(Random.fd, &fds);
-		/* only /dev/random implements polling */
-		ret = pselect((Random.fd + 1), NULL, &fds, NULL, NULL,
-			      &unblocked);
-
-		sigprocmask(SIG_SETMASK, &unblocked, NULL);
-
-		if (-1 == ret && EINTR != errno) {
-			if (exit_on_error) {
-				int errsv = errno;
-
-				dealloc();
-				exit(errsv);
-			}
-			dolog(JENT_LOG_ERR, "Select returned with error %s", strerror(errno));
-		}
-		if (0 <= ret) {
-			dolog(JENT_LOG_VERBOSE, "Wakeup call for select on /dev/random");
-			written = gather_entropy_retry(&Random);
-			dolog(JENT_LOG_VERBOSE, "%zd bytes written to /dev/random",
-			      written);
-		}
-	}
-}
-
-/*
  * Install a signal handler via sigaction(2) - unlike signal(2) its semantics
- * are unambiguous across systems.
- *
- * SA_RESTART is requested so that the blocking calls used elsewhere (read(2)
- * on the procfs files, the RNDADDENTROPY IOCTL) are resumed rather than
- * failing with EINTR. This does not affect the wait in select_fd(): per
- * signal(7) pselect(2) is never restarted and always reports EINTR, which is
- * exactly what the main loop needs to notice a pending flag.
+ * are unambiguous across systems. SA_RESTART resumes blocking calls rather than
+ * failing them with EINTR, but per signal(7) neither ppoll(2) nor pselect(2),
+ * which is how the wait in rngd_os_run() notices a pending flag.
  */
-static int install_handler(int sig, void (*handler)(int), int flags)
+int install_handler(int sig, void (*handler)(int), int flags)
 {
 	struct sigaction sa;
 
@@ -1282,25 +823,31 @@ static int install_handler(int sig, void (*handler)(int), int flags)
 	return sigaction(sig, &sa, NULL);
 }
 
-static void install_alarm(unsigned int secs)
+static const int term_sigs[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM };
+
+void term_signals(sigset_t *set)
 {
-	if (lrng_present())
-		return;
-	dolog(JENT_LOG_DEBUG, "Install alarm signal handler");
-	if (install_handler(SIGALRM, sig_entropy_avail, 0))
-		dolog(JENT_LOG_ERR, "Cannot install alarm handler: %s",
-		      strerror(errno));
-	alarm(secs);
+	size_t i;
+
+	sigemptyset(set);
+	for (i = 0; i < ARRAY_SIZE(term_sigs); i++)
+		sigaddset(set, term_sigs[i]);
+}
+
+void user_signals(sigset_t *set)
+{
+	sigemptyset(set);
+	sigaddset(set, SIGUSR1);
+	sigaddset(set, SIGUSR2);
 }
 
 static void install_term(void)
 {
-	static const int term_sigs[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM };
 	size_t i;
 
 	dolog(JENT_LOG_DEBUG, "Install termination signal handler");
 
-	for (i = 0; i < (sizeof(term_sigs) / sizeof(term_sigs[0])); i++) {
+	for (i = 0; i < ARRAY_SIZE(term_sigs); i++) {
 		/*
 		 * SA_RESETHAND restores the default disposition once the
 		 * signal was delivered: if the clean shutdown cannot complete,
@@ -1319,148 +866,227 @@ static void install_term(void)
  * allocation functions
  *******************************************************************/
 
-static void dealloc_rng(struct kernel_rng *rng)
+void dealloc(void)
 {
-	if (NULL != rng->ec) {
-		jent_entropy_collector_free(rng->ec);
-		rng->ec = NULL;
+	if (NULL != Random.ec) {
+		jent_entropy_collector_free(Random.ec);
+		Random.ec = NULL;
 	}
-	if (NULL != rng->rpi) {
-		memset(rng->rpi, 0, RNDADDENTROPY_ALLOCSIZE);
-		free(rng->rpi);
-		rng->rpi = NULL;
-	}
-	if (-1 != rng->fd) {
-		close(rng->fd);
-		rng->fd = -1;
-	}
-}
-
-static void dealloc(void)
-{
-	dealloc_rng(&Random);
-	if (-1 != Entropy_avail_fd) {
-		close(Entropy_avail_fd);
-		Entropy_avail_fd = -1;
-	}
-	if (-1 != Entropy_thresh_fd) {
-		close(Entropy_thresh_fd);
-		Entropy_thresh_fd = -1;
+	rngd_os_dealloc();
+	if (-1 != Random.fd) {
+		close(Random.fd);
+		Random.fd = -1;
 	}
 	if (-1 != Pidfile_fd) {
+		/*
+		 * Under the lock, or a new instance could lose the file. Should
+		 * dropped privileges forbid it, the next start reuses it empty.
+		 */
+		if (NULL != Pidfile && unlink(Pidfile) && ENOENT != errno) {
+			dolog(JENT_LOG_NOTICE, "Cannot remove PID file %s: %s",
+			      Pidfile, strerror(errno));
+			if (ftruncate(Pidfile_fd, 0))
+				dolog(JENT_LOG_NOTICE, "Cannot empty PID file %s: %s",
+				      Pidfile, strerror(errno));
+		}
 		close(Pidfile_fd);
 		Pidfile_fd = -1;
-		if (NULL != Pidfile)
-			unlink(Pidfile);
 	}
 }
 
-static int alloc_rng(struct kernel_rng *rng)
+static void alloc(void)
 {
-	rng->ec = jent_entropy_collector_alloc(jent_osr, jent_flags);
-	if (!rng->ec) {
-		dolog(JENT_LOG_ERR, "Allocation of entropy collector failed");
-		return -EAGAIN;
-	}
-
-	if (status) {
-		char buf[4096];
-		int ret = jent_status(rng->ec, buf, sizeof(buf));
-
-		if (ret)
-			return ret;
-
-		fprintf(stderr, "%s\n", buf);
-		return -EAGAIN;
-	}
-
-	rng->rpi = malloc(RNDADDENTROPY_ALLOCSIZE);
-	if (!rng->rpi) {
-		dolog(JENT_LOG_ERR, "Cannot allocate memory for random bytes");
-		dealloc_rng(rng);
-		return -ENOMEM;
-	}
-
-	rng->fd = open(rng->dev, O_WRONLY);
-	if (-1 == rng->fd) {
-		int errsv = errno;
-
-		dolog(JENT_LOG_ERR, "Open of %s failed: %s", rng->dev, strerror(errno));
-		dealloc_rng(rng);
-		return -errsv;
-	}
-
-	return 0;
-}
-
-static int alloc(void)
-{
-	int ret = 0;
 	ssize_t written = 0;
 
-	ret = jent_entropy_init_ex(jent_osr, jent_flags);
-	if (ret) {
-		dolog(JENT_LOG_ERR, "The initialization of CPU Jitter RNG failed with error code %d\n", ret);
-		return ret;
-	}
+	start_jent(&Random, JENT_LOG_ERR, "after its initialization");
 
-	ret = alloc_rng(&Random);
-	if (ret)
-		return ret;
+	Random.fd = open(Random.dev, O_WRONLY);
+	if (-1 == Random.fd)
+		dolog(JENT_LOG_ERR, "Open of %s failed: %s", Random.dev,
+		      strerror(errno));
 
-	Entropy_avail_fd = open(ENTROPYAVAIL, O_RDONLY);
-	if (-1 == Entropy_avail_fd) {
-		int errsv = errno;
+	rngd_os_alloc();
 
-		dolog(JENT_LOG_ERR, "Open of %s failed: %s", ENTROPYAVAIL, strerror(errno));
-		dealloc();
-		return -errsv;
-	}
-
-	Entropy_thresh_fd = open(ENTROPYTHRESH, O_RDONLY);
-	if (-1 == Entropy_thresh_fd) {
-		int errsv = errno;
-
-		dolog(JENT_LOG_ERR, "Open of %s failed: %s", ENTROPYTHRESH, strerror(errno));
-		dealloc();
-		return -errsv;
-	}
+	if (oneshot)
+		rngd_os_drop_privileges(1);
 
 	written = gather_entropy(&Random);
 	if (written >= 0) {
-		dolog(JENT_LOG_VERBOSE, "%zd bytes to /dev/random", written);
+		dolog(JENT_LOG_VERBOSE, "%zd bytes written to %s", written,
+		      Random.dev);
 	} else {
-		/*
-		 * We consider this as no error at this point - note that
-		 * dolog(JENT_LOG_ERR) terminates the daemon, which would defeat the
-		 * re-initialization performed by gather_entropy_retry().
-		 * gather_entropy() already honors --exit-on-error itself.
-		 */
-		dolog(JENT_LOG_WARN, "Cannot write to /dev/random, failure: %zd",
-		      written);
+		/* dolog(JENT_LOG_ERR) would end the daemon, not retry this */
+		dolog(JENT_LOG_NOTICE, "The first seed of %s failed, retrying: %zd",
+		      Random.dev, written);
+	}
+}
+
+/* --status: on stderr, the log being stdout's. No root or /dev/random needed */
+static void print_status(void)
+{
+	char buf[4096];
+
+	/* In Random, so that dealloc() frees it on every exit */
+	start_jent(&Random, JENT_LOG_ERR, "after its initialization");
+
+	if (jent_status(Random.ec, buf, sizeof(buf)))
+		dolog(JENT_LOG_ERR, "Cannot obtain the status of the Jitter RNG");
+
+	/* As it is: jent_status() ends the document with a newline */
+	fputs(buf, stderr);
+}
+
+/*******************************************************************
+ * --generate
+ *******************************************************************/
+
+/* Bytes of the Jitter RNG --generate reads at a time */
+#define GENERATE_CHUNK	1024
+
+/* All @len bytes of @buf to @fd: 0 or a -errno, -ENOSPC if it takes no more */
+int write_all(int fd, const char *buf, size_t len)
+{
+	while (len) {
+		ssize_t ret = write(fd, buf, len);
+
+		if (ret < 0 && errno == EINTR)
+			continue;
+		if (ret < 0)
+			return -errno;
+		if (ret == 0)
+			return -ENOSPC;
+		buf += ret;
+		len -= (size_t)ret;
 	}
 
 	return 0;
+}
+
+/* What --output and --pid take: a regular file of our user, with one link */
+static int own_single_link_file(const struct stat *st)
+{
+	return S_ISREG(st->st_mode) && st->st_uid == geteuid() &&
+	       st->st_nlink == 1;
+}
+
+/*
+ * --generate: random bytes to stdout or --output, raw or as hex digits. A
+ * failed read ends the run rather than re-initializing: what was written
+ * stays, and the exit status tells.
+ */
+static void generate_bytes(void)
+{
+	static const char digits[] = "0123456789abcdef";
+	char buf[GENERATE_CHUNK], hexbuf[2 * GENERATE_CHUNK];
+	const char *name = output ? output : "stdout";
+	unsigned int left = generate;
+	int fd = STDOUT_FILENO, ret = 0;
+
+	/* In Random, so that dealloc() frees it on every exit */
+	start_jent(&Random, JENT_LOG_ERR, "after its initialization");
+
+	if (output) {
+		struct stat st;
+
+		/*
+		 * Nothing planted to read the bytes or to clobber a file:
+		 * O_TRUNC waits for the check, and O_NONBLOCK keeps a FIFO
+		 * without a reader from blocking the open.
+		 */
+		fd = open(output, O_WRONLY|O_CREAT|O_NOFOLLOW|O_NONBLOCK,
+			  S_IRUSR|S_IWUSR);
+		if (-1 == fd)
+			dolog(JENT_LOG_ERR, "Cannot open %s: %s", output,
+			      strerror(errno));
+		if (fstat(fd, &st))
+			dolog(JENT_LOG_ERR, "Cannot stat %s: %s", output,
+			      strerror(errno));
+		if (!own_single_link_file(&st))
+			dolog(JENT_LOG_ERR, "%s is not a regular file of user %u with a single link",
+			      output, (unsigned int)geteuid());
+		if (fchmod(fd, S_IRUSR|S_IWUSR) || ftruncate(fd, 0) ||
+		    -1 == fcntl(fd, F_SETFL, 0))
+			dolog(JENT_LOG_ERR, "Cannot prepare %s: %s", output,
+			      strerror(errno));
+	}
+
+	/* Not before the open: root may name any file. */
+	rngd_os_drop_privileges(0);
+
+	while (left) {
+		size_t len = left < sizeof(buf) ? left : sizeof(buf), i;
+		const char *data = buf;
+		size_t datalen = len;
+		ssize_t got = read_jent(&Random, buf, len);
+
+		if (got < 0 || (size_t)got != len)
+			break;
+
+		if (hex) {
+			for (i = 0; i < len; i++) {
+				unsigned char c = (unsigned char)buf[i];
+
+				hexbuf[2 * i] = digits[c >> 4];
+				hexbuf[2 * i + 1] = digits[c & 0xf];
+			}
+			data = hexbuf;
+			datalen = 2 * len;
+		}
+
+		ret = write_all(fd, data, datalen);
+		if (ret)
+			break;
+		left -= (unsigned int)len;
+	}
+
+	memset_secure(buf, 0, sizeof(buf));
+	memset_secure(hexbuf, 0, sizeof(hexbuf));
+
+	if (left && !ret)
+		dolog(JENT_LOG_ERR, "Reading the Jitter RNG failed after %u of %u bytes",
+		      generate - left, generate);
+	if (!ret && output && close(fd))
+		ret = -errno;
+	if (ret)
+		dolog(JENT_LOG_ERR, "Cannot write to %s: %s", name,
+		      strerror(-ret));
+
+	dolog(JENT_LOG_VERBOSE, "%u bytes to %s", generate, name);
 }
 
 static void create_pid_file(const char *pid_file)
 {
 	char pid_str[12];	/* max. integer length + '\n' + null */
+	struct stat st, now;
 	int fd;
 
 	/*
-	 * Deliberately without O_EXCL: a PID file left behind by a daemon that
-	 * was killed must not stop a new instance from starting. The advisory
-	 * lock taken below - not the presence of the file - is what ensures
-	 * that only one copy runs.
-	 *
-	 * O_NOFOLLOW retains the protection that O_EXCL used to provide
-	 * against being redirected through a planted symlink.
+	 * No O_EXCL: a PID file left by a killed daemon must not stop a new
+	 * one, the lock below ensures that only one runs. O_NOFOLLOW and the
+	 * check below keep a planted symlink or hard link from redirecting the
+	 * truncation, O_NONBLOCK keeps a FIFO from blocking the open.
 	 */
-	fd = open(pid_file, O_RDWR|O_CREAT|O_NOFOLLOW, S_IRUSR|S_IWUSR);
+again:
+	fd = open(pid_file, O_RDWR|O_CREAT|O_NOFOLLOW|O_NONBLOCK,
+		  S_IRUSR|S_IWUSR);
 	if (fd == -1)
 		dolog(JENT_LOG_ERR, "Cannot open pid file %s: %s", pid_file,
 		      strerror(errno));
+
+	/* Not in Pidfile_fd yet: dealloc() leaves a file refused here alone. */
+	if (fstat(fd, &st))
+		dolog(JENT_LOG_ERR, "Cannot stat pid file %s: %s", pid_file,
+		      strerror(errno));
+
+	/* An instance shutting down unlinked it since the open. */
+	if (!st.st_nlink) {
+		close(fd);
+		goto again;
+	}
+
+	if (!own_single_link_file(&st))
+		dolog(JENT_LOG_ERR, "PID file %s is not a regular file of user %u with a single link",
+		      pid_file, (unsigned int)geteuid());
 
 	if (lockf(fd, F_TLOCK, 0) == -1) {
 		int errsv = errno;
@@ -1480,6 +1106,13 @@ static void create_pid_file(const char *pid_file)
 			      strerror(errsv));
 	}
 
+	/* Unlinked since the open: a lock on it holds nobody off the path */
+	if (lstat(pid_file, &now) || now.st_dev != st.st_dev ||
+	    now.st_ino != st.st_ino) {
+		close(fd);
+		goto again;
+	}
+
 	/* From here on we own the PID file and dealloc() may remove it. */
 	Pidfile_fd = fd;
 
@@ -1493,20 +1126,21 @@ static void create_pid_file(const char *pid_file)
 		dolog(JENT_LOG_ERR, "Cannot write to pid file");
 }
 
-static void daemonize(void)
+/* The write end of the pipe the parent of daemonize() waits on */
+static int Ready_fd = -1;
+/* What daemon_ready() puts in place of the standard files */
+static int Null_fd = -1;
+
+/* Fork, for a daemon that init did not start: the parent never returns. */
+static void detach(void)
 {
 	int ready[2];
 	pid_t pid;
-	
-	/* already a daemon */
-	if (1 == getppid())
-	       return;
 
 	/*
-	 * The parent exits with the verdict of the child, which writes a byte
-	 * once it owns the PID file: a second instance naming the same file
-	 * fails its start, and the file exists when the start returns. A child
-	 * that exits before - dolog(JENT_LOG_ERR) - leaves only EOF.
+	 * The child writes a byte once it runs, the first seed tried: exit 0
+	 * says the daemon is up, not that the seed worked. A child that exits
+	 * before leaves EOF, and the parent takes over its exit status.
 	 */
 	if (pipe(ready))
 		dolog(JENT_LOG_ERR, "Cannot create pipe to daemonize: %s",
@@ -1525,55 +1159,148 @@ static void daemonize(void)
 	 */
 	if (0 < pid) {
 		ssize_t n;
+		int wstatus;
 		char c;
 
 		close(ready[1]);
 		do {
 			n = read(ready[0], &c, 1);
 		} while (n < 0 && errno == EINTR);
-		_exit(n == 1 ? 0 : 1);
+		if (n == 1)
+			_exit(0);
+		while (waitpid(pid, &wstatus, 0) < 0) {
+			if (errno != EINTR)
+				_exit(1);
+		}
+		_exit(WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : 1);
 	}
 
 	/* we are the child now */
 	close(ready[0]);
+	Ready_fd = ready[1];
 
 	/* new SID for the child process */
 	if (setsid() < 0)
 		dolog(JENT_LOG_ERR, "Cannot obtain new SID for child\n");
+}
+
+/* @path, absolute: daemonize() leaves the directory it is relative to */
+static const char *absolute_path(const char *path)
+{
+	char cwd[PATH_MAX], *full;
+	size_t len;
+
+	if ('/' == *path)
+		return path;
+
+	if (!getcwd(cwd, sizeof(cwd)))
+		dolog_exit(RNGD_EXIT_ERROR, "Cannot resolve %s: %s", path,
+			   strerror(errno));
+
+	len = strlen(cwd) + strlen(path) + 2;
+	full = malloc(len);
+	if (!full)
+		dolog_exit(RNGD_EXIT_ERROR, "Cannot resolve %s: %s", path,
+			   strerror(ENOMEM));
+	snprintf(full, len, "%s/%s", cwd, path);
+
+	return full;
+}
+
+/*
+ * Before the Jitter RNG is allocated: a forked child does not inherit the
+ * memory locks of FIPS and NTG.1 mode. daemon_ready() completes it.
+ */
+static void daemonize(void)
+{
+	/* Already a daemon, whose parent would have nothing to wait for */
+	if (1 != getppid())
+		detach();
+
+	if (Pidfile && strlen(Pidfile))
+		Pidfile = absolute_path(Pidfile);
+	Random.dev = absolute_path(Random.dev);
 
 	/* Change the current working directory.  This prevents the current
 	 * directory from being locked; hence not being able to remove it. */
 	if ((chdir("/")) < 0)
 		dolog(JENT_LOG_ERR, "Cannot change directory\n");
-	
+
+	/* Now: no sandbox opens it later, and the descriptors take it there. */
+	Null_fd = open("/dev/null", O_RDWR);
+	if (-1 == Null_fd)
+		dolog(JENT_LOG_ERR, "Cannot open /dev/null: %s",
+		      strerror(errno));
+
 	if (Pidfile && strlen(Pidfile))
 		create_pid_file(Pidfile);
+}
 
-	/* Redirect standard files to /dev/null */
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-result"
-	freopen( "/dev/null", "r", stdin);
-	freopen( "/dev/null", "w", stdout);
-	freopen( "/dev/null", "w", stderr);
-#pragma GCC diagnostic pop
+/*
+ * Nothing can fail the start any more: until here a failure still had the
+ * invoker's terminal and exit status.
+ */
+void daemon_ready(void)
+{
+	int fd;
 
-	/* Started: release the parent. */
-	if (write(ready[1], "", 1) != 1)
-		dolog(JENT_LOG_ERR, "Cannot signal the start to the parent");
-	close(ready[1]);
+	if (-1 == Null_fd)
+		return;
+
+	dolog(JENT_LOG_NOTICE, "Daemonized as PID %d", (int)getpid());
+
+	fflush(NULL);
+	for (fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++)
+		dup2(Null_fd, fd);
+	close(Null_fd);
+	Null_fd = -1;
 
 	/* stdout is no longer a terminal, so drop the colors */
-	detect_color();
+	use_color = 0;
+
+	/* Started: release the parent. */
+	if (-1 != Ready_fd) {
+		if (write(Ready_fd, "", 1) != 1)
+			dolog(JENT_LOG_WARN, "Cannot signal the start to the parent");
+		close(Ready_fd);
+		Ready_fd = -1;
+	}
 }
 
 
+/*
+ * Open /dev/null on each closed standard descriptor: /dev/random opened as 1
+ * would give way to the /dev/null of daemon_ready(), and the syslog socket as 1
+ * would receive the bytes of --generate. Returns the mask of those closed.
+ */
+static unsigned int open_std_fds(void)
+{
+	unsigned int closed = 0;
+	int fd;
+
+	for (fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++) {
+		if (-1 != fcntl(fd, F_GETFD) || EBADF != errno)
+			continue;
+		/* The lowest free number, which is fd */
+		if (open("/dev/null", O_RDWR) != fd)
+			exit(1);
+		closed |= 1U << fd;
+	}
+
+	return closed;
+}
+
 int main(int argc, char *argv[])
 {
-	int ret;
+	unsigned int closed_fds;
 
-	detect_color();
+	/* Before anything opens a file */
+	closed_fds = open_std_fds();
 
 	parse_opts(argc, argv);
+
+	/* After the options: --generate moves the log to stderr */
+	detect_color();
 
 	/*
 	 * Establish the syslog connection before anything can log, and before
@@ -1584,29 +1311,53 @@ int main(int argc, char *argv[])
 	if (use_syslog)
 		openlog("jitterentropy-rngd", LOG_PID | LOG_NDELAY, LOG_DAEMON);
 
-	if (geteuid())
-		dolog(JENT_LOG_ERR, "Program must start as root!");
+	rngd_os_harden();
 
-	ret = alloc();
-	if (ret)
-		goto out;
+	/* Before the operating system's part: the kernel takes nothing here */
+	if (generate) {
+		/* Not into the /dev/null standing in for a closed stdout */
+		if (!output && (closed_fds & (1U << STDOUT_FILENO)))
+			dolog(JENT_LOG_ERR, "Standard output is closed");
+		generate_bytes();
+		dealloc();
+		return 0;
+	}
+	if (status) {
+		print_status();
+		dealloc();
+		return RNGD_EXIT_ERROR;
+	}
+
+	/*
+	 * Not for --generate, which a reader going away ends quietly: here that
+	 * is a log's or the parent's, no reason to stop seeding.
+	 */
+	if (install_handler(SIGPIPE, SIG_IGN, 0))
+		dolog(JENT_LOG_ERR, "Cannot ignore SIGPIPE: %s",
+		      strerror(errno));
+
+	rngd_os_start();
+
+	if (!foreground && !oneshot)
+		daemonize();
+
+	alloc();
 
 	/* alloc() injected once; a failure gets the retries the alarm has */
 	if (oneshot) {
 		if (!seeded)
 			gather_entropy_retry(&Random);
+		if (seeded)
+			dolog(JENT_LOG_NOTICE, "Seeded the kernel, exiting");
 		dealloc();
 		return seeded ? 0 : 1;
 	}
 
-	if (!foreground)
-		daemonize();
 	install_term();
-	install_alarm(alarm_period[0]);
-	select_fd();
-	/* NOTREACHED */
 
-out:
-	dealloc();
-	return -ret;
+	/* The zone file is a file: read it while there is a file system. */
+	tzset();
+	rngd_os_sandbox();
+	rngd_os_run();
+	/* NOTREACHED */
 }

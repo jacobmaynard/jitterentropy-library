@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# This test is intended to analyze the hash lopp entropy rate. It invokes
+# This test is intended to analyze the hash loop entropy rate. It invokes
 # the hash operation with all supported hash loop iterations and measures its
 # execution time.
 #
@@ -18,13 +18,13 @@ raw_entropy_ntg1_hashloop()
 	shift
 
 	echo "---"
-	echo "Obtaining $NUM_EVENTS raw entropy measurement from Jitter RNG"
+	echo "Obtaining $NUM_EVENTS raw entropy measurements from Jitter RNG"
 
 	local cmdopts="--hloopcnt ${hashloop} --hashloop $@"
 
 	if [ -n "$FORCE_NOTIME_NOISE_SOURCE" ]
 	then
-		cmdopts="$cmdopts --disable-internal-timer"
+		cmdopts="$cmdopts --force-internal-timer"
 	fi
 
 	$JENT_HASHTIME $NUM_EVENTS 1 $OUTDIR/${NONIID_HASH_DATA}_${hashloop} $cmdopts

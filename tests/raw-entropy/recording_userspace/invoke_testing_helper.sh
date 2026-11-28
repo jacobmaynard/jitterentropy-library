@@ -57,7 +57,7 @@ lfsroutput()
 
 	if [ -n "$FORCE_NOTIME_NOISE_SOURCE" ]
 	then
-		cmdopts="$cmdopts --disable-internal-timer"
+		cmdopts="$cmdopts --force-internal-timer"
 	fi
 
 	./jitterentropy-rng $NUM_EVENTS $cmdopts > $OUTDIR/$IID_DATA
@@ -67,7 +67,7 @@ lfsroutput()
 
 raw_entropy_restart()
 {
-	echo "Obtaining $NUM_RESTART raw entropy measurement with $NUM_EVENTS_RESTART restarts from Jitter RNG"
+	echo "Obtaining $NUM_RESTART raw entropy measurements with $NUM_EVENTS_RESTART restarts from Jitter RNG"
 
 	make -s -f Makefile.hashtime
 
@@ -75,7 +75,7 @@ raw_entropy_restart()
 
 	if [ -n "$FORCE_NOTIME_NOISE_SOURCE" ]
 	then
-		cmdopts="$cmdopts --disable-internal-timer"
+		cmdopts="$cmdopts --force-internal-timer"
 	fi
 
 	$JENT_HASHTIME $NUM_EVENTS_RESTART $NUM_RESTART $OUTDIR/$NONIID_RESTART_DATA $cmdopts
@@ -85,7 +85,7 @@ raw_entropy_restart()
 
 raw_entropy()
 {
-	echo "Obtaining $NUM_EVENTS raw entropy measurement from Jitter RNG"
+	echo "Obtaining $NUM_EVENTS raw entropy measurements from Jitter RNG"
 
 	make -s -f Makefile.hashtime
 
@@ -93,7 +93,7 @@ raw_entropy()
 
 	if [ -n "$FORCE_NOTIME_NOISE_SOURCE" ]
 	then
-		cmdopts="$cmdopts --disable-internal-timer"
+		cmdopts="$cmdopts --force-internal-timer"
 	fi
 
 	$JENT_HASHTIME $NUM_EVENTS 1 $OUTDIR/$NONIID_DATA $cmdopts
@@ -104,7 +104,7 @@ raw_entropy()
 
 raw_entropy_ntg1_hash()
 {
-	echo "Obtaining $NUM_EVENTS raw entropy measurement from Jitter RNG"
+	echo "Obtaining $NUM_EVENTS raw entropy measurements from Jitter RNG"
 
 	make -s -f Makefile.hashtime
 
@@ -112,7 +112,7 @@ raw_entropy_ntg1_hash()
 
 	if [ -n "$FORCE_NOTIME_NOISE_SOURCE" ]
 	then
-		cmdopts="$cmdopts --disable-internal-timer"
+		cmdopts="$cmdopts --force-internal-timer"
 	fi
 
 	$JENT_HASHTIME $NUM_EVENTS 1 $OUTDIR/$NONIID_HASH_DATA $cmdopts
@@ -122,7 +122,7 @@ raw_entropy_ntg1_hash()
 
 raw_entropy_ntg1_hash_restart()
 {
-	echo "Obtaining $NUM_RESTART raw entropy measurement with $NUM_EVENTS_RESTART restarts from Jitter RNG"
+	echo "Obtaining $NUM_RESTART raw entropy measurements with $NUM_EVENTS_RESTART restarts from Jitter RNG"
 
 	make -s -f Makefile.hashtime
 
@@ -130,7 +130,7 @@ raw_entropy_ntg1_hash_restart()
 
 	if [ -n "$FORCE_NOTIME_NOISE_SOURCE" ]
 	then
-		cmdopts="$cmdopts --disable-internal-timer"
+		cmdopts="$cmdopts --force-internal-timer"
 	fi
 
 	$JENT_HASHTIME $NUM_EVENTS_RESTART $NUM_RESTART $OUTDIR/$NONIID_HASH_RESTART_DATA $cmdopts
@@ -140,7 +140,7 @@ raw_entropy_ntg1_hash_restart()
 
 raw_entropy_ntg1_memacc()
 {
-	echo "Obtaining $NUM_EVENTS raw entropy measurement from Jitter RNG"
+	echo "Obtaining $NUM_EVENTS raw entropy measurements from Jitter RNG"
 
 	make -s -f Makefile.hashtime
 
@@ -148,7 +148,7 @@ raw_entropy_ntg1_memacc()
 
 	if [ -n "$FORCE_NOTIME_NOISE_SOURCE" ]
 	then
-		cmdopts="$cmdopts --disable-internal-timer"
+		cmdopts="$cmdopts --force-internal-timer"
 	fi
 
 	$JENT_HASHTIME $NUM_EVENTS 1 $OUTDIR/$NONIID_MEMLOOP_DATA $cmdopts
@@ -158,7 +158,7 @@ raw_entropy_ntg1_memacc()
 
 raw_entropy_ntg1_memacc_restart()
 {
-	echo "Obtaining $NUM_RESTART raw entropy measurement with $NUM_EVENTS_RESTART restarts from Jitter RNG"
+	echo "Obtaining $NUM_RESTART raw entropy measurements with $NUM_EVENTS_RESTART restarts from Jitter RNG"
 
 	make -s -f Makefile.hashtime
 
@@ -166,7 +166,7 @@ raw_entropy_ntg1_memacc_restart()
 
 	if [ -n "$FORCE_NOTIME_NOISE_SOURCE" ]
 	then
-		cmdopts="$cmdopts --disable-internal-timer"
+		cmdopts="$cmdopts --force-internal-timer"
 	fi
 
 	$JENT_HASHTIME $NUM_EVENTS_RESTART $NUM_RESTART $OUTDIR/$NONIID_MEMLOOP_RESTART_DATA $cmdopts

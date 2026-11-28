@@ -20,13 +20,13 @@ raw_entropy_ntg1_memloop()
 	shift
 
 	echo "---"
-	echo "Obtaining $NUM_EVENTS raw entropy measurement from Jitter RNG"
+	echo "Obtaining $NUM_EVENTS raw entropy measurements from Jitter RNG"
 
 	local cmdopts="--max-mem ${memsize} $@"
 
 	if [ -n "$FORCE_NOTIME_NOISE_SOURCE" ]
 	then
-		cmdopts="$cmdopts --disable-internal-timer"
+		cmdopts="$cmdopts --force-internal-timer"
 	fi
 
 	$JENT_HASHTIME $NUM_EVENTS 1 $OUTDIR/${NONIID_MEMLOOP_DATA}_${testtype}${memsize} $cmdopts
@@ -40,13 +40,13 @@ raw_entropy_ntg1_hashloop()
 	shift
 
 	echo "---"
-	echo "Obtaining $NUM_EVENTS raw entropy measurement from Jitter RNG"
+	echo "Obtaining $NUM_EVENTS raw entropy measurements from Jitter RNG"
 
 	local cmdopts="--hloopcnt ${hashloop} $@"
 
 	if [ -n "$FORCE_NOTIME_NOISE_SOURCE" ]
 	then
-		cmdopts="$cmdopts --disable-internal-timer"
+		cmdopts="$cmdopts --force-internal-timer"
 	fi
 
 	$JENT_HASHTIME $NUM_EVENTS 1 $OUTDIR/${NONIID_HASH_DATA}_${hashloop} $cmdopts
@@ -69,7 +69,7 @@ done
 make -s -f Makefile.hashtime clean
 
 ################################################################################
-# Measure with random memory access
+# Measure with deterministic memory access
 make -s -f Makefile.hashtime
 
 size=1
